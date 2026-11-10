@@ -8,8 +8,11 @@
 //!
 //! A protocol's module is declared here and nowhere else; the filter above then covers it.
 
+pub mod kamino;
 pub mod meteora;
 pub mod pancakeswap;
+pub mod phoenix;
+pub mod pump;
 pub mod pyth;
 pub mod raydium;
 pub mod whirlpool;
