@@ -1,12 +1,6 @@
 #[cfg(feature = "integration-tests")]
-pub mod bisonfi;
-#[cfg(feature = "integration-tests")]
 pub mod chainlink;
-#[cfg(feature = "integration-tests")]
-pub mod goonfi;
 pub mod helpers;
-#[cfg(feature = "integration-tests")]
-pub mod humidifi;
 pub mod integration;
 #[cfg(feature = "integration-tests")]
 pub mod openbook;
@@ -15,5 +9,3 @@ pub mod plugin;
 pub mod protocols;
 pub mod scenario_scripts;
 pub mod simnet_events;
-#[cfg(feature = "integration-tests")]
-pub mod solfi;
