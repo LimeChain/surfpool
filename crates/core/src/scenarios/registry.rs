@@ -76,6 +76,16 @@ pub const HUMIDIFI_VAULT_OVERRIDES_CONTENT: &str =
 pub const HUMIDIFI_KEEP_ALIVE_CONTENT: &str =
     include_str!("./protocols/humidifi/v8/keep-alive.yaml");
 
+pub const SCORCH_ASSET_OVERRIDES_CONTENT: &str =
+    include_str!("./protocols/scorch/v1/asset-overrides.yaml");
+pub const SCORCH_PAIR_OVERRIDES_CONTENT: &str =
+    include_str!("./protocols/scorch/v1/pair-overrides.yaml");
+pub const SCORCH_VAULT_OVERRIDES_CONTENT: &str =
+    include_str!("./protocols/scorch/v1/vault-overrides.yaml");
+pub const SCORCH_ORACLE_OVERRIDES_CONTENT: &str =
+    include_str!("./protocols/scorch/v1/oracle-overrides.yaml");
+pub const SCORCH_KEEP_ALIVE_CONTENT: &str = include_str!("./protocols/scorch/v1/keep-alive.yaml");
+
 pub const WHIRLPOOL_IDL_CONTENT: &str = include_str!("./protocols/whirlpool/idl.json");
 pub const WHIRLPOOL_OVERRIDES_CONTENT: &str = include_str!("./protocols/whirlpool/overrides.yaml");
 
@@ -156,6 +166,7 @@ impl TemplateRegistry {
         default.load_humidifi_overrides();
         default.load_solfi_overrides();
         default.load_bisonfi_overrides();
+        default.load_scorch_overrides();
         default.load_whirlpool_overrides();
         default.load_spl_token_overrides();
         default.load_pump_overrides();
@@ -299,6 +310,14 @@ impl TemplateRegistry {
     pub fn load_bisonfi_overrides(&mut self) {
         self.load_raw_layout_overrides(BISONFI_OVERRIDES_CONTENT, "bisonfi");
         self.load_keep_alive(None, BISONFI_KEEP_ALIVE_CONTENT, "bisonfi");
+    }
+
+    pub fn load_scorch_overrides(&mut self) {
+        self.load_raw_layout_overrides(SCORCH_ASSET_OVERRIDES_CONTENT, "scorch-asset");
+        self.load_raw_layout_overrides(SCORCH_PAIR_OVERRIDES_CONTENT, "scorch-pair");
+        self.load_raw_layout_overrides(SCORCH_VAULT_OVERRIDES_CONTENT, "scorch-vault");
+        self.load_raw_layout_overrides(SCORCH_ORACLE_OVERRIDES_CONTENT, "scorch-oracle");
+        self.load_keep_alive(None, SCORCH_KEEP_ALIVE_CONTENT, "scorch");
     }
 
     pub fn load_kamino_overrides(&mut self) {
@@ -891,11 +910,11 @@ templates:
         // Pyth (1) + Jupiter (1) + Raydium CLMM (1) + Raydium AMM v4 (4) + Meteora (2)
         // + Kamino (Lend 17, Scope 3, Farms 5, Swap 2, Vault 5, Liquidity 4 = 36)
         // + Whirlpool (6) + SPL Token (2) + Pump (2) + PumpSwap (3) + GoonFi (4) + HumidiFi (3)
-        // + SolFi (4) + BisonFi (3) + Phoenix Eternal (19) = 91
+        // + SolFi (4) + BisonFi (3) + Scorch (9) + Phoenix Eternal (19) = 100
         assert_eq!(
             registry.count(),
-            91,
-            "Registry should load 91 templates total"
+            100,
+            "Registry should load 100 templates total"
         );
 
         assert!(registry.contains("pyth-price-feed-v2"));
@@ -992,6 +1011,20 @@ templates:
         assert!(
             !registry.contains("bisonfi-freshness"),
             "the quote stays fresh by keep-alive"
+        );
+
+        assert!(registry.contains("scorch-asset-spread"));
+        assert!(registry.contains("scorch-price-band"));
+        assert!(registry.contains("scorch-asset-status"));
+        assert!(registry.contains("scorch-pair-spread"));
+        assert!(registry.contains("scorch-pair-status"));
+        assert!(registry.contains("scorch-vault-balance"));
+        assert!(registry.contains("scorch-oracle-price"));
+        assert!(registry.contains("scorch-asset-size-impact"));
+        assert!(registry.contains("scorch-pair-size-impact"));
+        assert!(
+            !registry.contains("scorch-oracle-publication"),
+            "keep-alive templates are not offered"
         );
 
         for template_id in ["bisonfi-fair-value", "bisonfi-depth", "bisonfi-spread"] {
@@ -1571,6 +1604,13 @@ templates: []
             registry.by_protocol("HumidiFi").len(),
             3,
             "Should have 3 HumidiFi templates"
+        );
+
+        assert_eq!(
+            registry.by_protocol("Scorch").len(),
+            9,
+            "Should have 9 Scorch templates (asset spread, price band, asset status, pair spread, \
+             pair status, vault, oracle price, asset and pair size impact)"
         );
 
         let phoenix_templates = registry.by_protocol("Phoenix Eternal");
@@ -2481,6 +2521,172 @@ templates: []
                 surfpool_types::KeepAliveAddress::Override
             };
             assert_eq!(import.address, expected, "{template_id}");
+        }
+    }
+
+    const SCORCH_TEMPLATES: [&str; 9] = [
+        "scorch-asset-spread",
+        "scorch-price-band",
+        "scorch-asset-status",
+        "scorch-pair-spread",
+        "scorch-pair-status",
+        "scorch-vault-balance",
+        "scorch-oracle-price",
+        "scorch-asset-size-impact",
+        "scorch-pair-size-impact",
+    ];
+
+    #[test]
+    fn test_every_scorch_property_has_guidance() {
+        let registry = TemplateRegistry::new();
+        let mut checked = 0;
+        for id in SCORCH_TEMPLATES {
+            let template = registry
+                .get(id)
+                .unwrap_or_else(|| panic!("missing Scorch template {id}"));
+            assert!(template.raw_layout, "{id} must use a raw layout");
+            assert!(
+                template
+                    .llm_context
+                    .as_deref()
+                    .is_some_and(|context| context.lines().count() >= 4),
+                "{id} needs substantive LLM guidance"
+            );
+            for property in &template.properties {
+                assert!(
+                    property
+                        .description
+                        .as_deref()
+                        .is_some_and(|description| !description.trim().is_empty()),
+                    "{id}:{} needs a property description",
+                    property.path
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 18, "every shipped Scorch property must be checked");
+    }
+
+    #[test]
+    fn scorch_templates_require_caller_selected_accounts() {
+        let registry = TemplateRegistry::new();
+        let oracle = "HLixVmXdBqzP1sXT9au4BHcvUjDgx5ev16cEJdd9tUSM";
+        let core = Pubkey::from_str_const("ojh19ojaKduoJZuaJADhcVGp4xt1TcdAvZmpVsCorch");
+        assert_eq!(
+            Pubkey::find_program_address(&[b"oracle"], &core)
+                .0
+                .to_string(),
+            oracle
+        );
+        for template_id in SCORCH_TEMPLATES {
+            let template = registry.get(template_id).expect("Scorch template");
+            // The oracle is the core program's one account for the seed `oracle`.
+            let expected = if template_id == "scorch-oracle-price" {
+                oracle
+            } else {
+                ""
+            };
+            assert_eq!(
+                template.address,
+                AccountAddress::Pubkey(expected.to_string()),
+                "{template_id} must require an explicit target account, or default to the oracle"
+            );
+            assert!(
+                template.constants.is_empty(),
+                "{template_id} must not embed a backend account catalog"
+            );
+            assert!(
+                template
+                    .llm_context
+                    .as_deref()
+                    .is_some_and(|context| context.contains("fetchBeforeUse")
+                        && context.contains("ojh19ojaKduoJZuaJADhcVGp4xt1TcdAvZmpVsCorch")),
+                "{template_id} must say how to find its account on the program"
+            );
+            let [import] = template.keep_alive.as_slice() else {
+                panic!("{template_id} must keep the oracle's slots current");
+            };
+            assert_eq!(import.template, "scorch-oracle-publication");
+            assert_eq!(
+                import.address,
+                surfpool_types::KeepAliveAddress::Account(AccountAddress::Pubkey(
+                    oracle.to_string()
+                )),
+                "{template_id} keeps alive the one oracle every Scorch pair reads"
+            );
+        }
+    }
+
+    /// The guidance's worked example: SOL at $140 with 9 decimals and scale 10000.
+    #[test]
+    fn scorch_oracle_price_example_writes_the_plain_price() {
+        let template = TemplateRegistry::new()
+            .get("scorch-oracle-price")
+            .cloned()
+            .expect("scorch-oracle-price");
+        let guidance = template.llm_context.as_deref().unwrap_or_default();
+        assert!(
+            guidance.contains("14000000 * 131072 = 1835008000000"),
+            "{guidance}"
+        );
+        assert_eq!(14_000_000u64 * 131_072, 1_835_008_000_000);
+        assert_eq!(140 * 10_000 * 10u64.pow(10) / 10u64.pow(9), 14_000_000);
+
+        let oracle = vec![0u8; 4144];
+        let written = template
+            .materialize_raw_layout(
+                &oracle,
+                &HashMap::from([(
+                    "prices.3.price".to_string(),
+                    serde_json::json!("1835008000000"),
+                )]),
+                0,
+            )
+            .expect("price write");
+        let row = 210 + 32 * 3;
+        assert!(
+            (0..oracle.len())
+                .filter(|i| written[*i] != oracle[*i])
+                .all(|i| (row..row + 8).contains(&i))
+        );
+        let stored = u64::from_le_bytes(written[row..row + 8].try_into().unwrap());
+        assert_eq!(stored.rotate_right(17) ^ 0xf661_df23_3baf_d080, 14_000_000);
+    }
+
+    /// Each size-impact example writes record 2's three fields and nothing else; record 24 is past
+    /// the ladder.
+    #[test]
+    fn scorch_size_impact_examples_write_one_record() {
+        let registry = TemplateRegistry::new();
+        for (id, ladder, size) in [
+            ("scorch-asset-size-impact", 88, 624),
+            ("scorch-pair-size-impact", 154, 658),
+        ] {
+            let template = registry.get(id).expect("size-impact template");
+            let guidance = template.llm_context.as_deref().unwrap_or_default();
+            let example = guidance.split("EXAMPLE").nth(1).expect("an example");
+            let values: HashMap<String, serde_json::Value> = example
+                .lines()
+                .filter_map(|line| line.trim().split_once(": "))
+                .map(|(key, value)| (key.to_string(), serde_json::json!(value.trim_matches('"'))))
+                .collect();
+            assert_eq!(values.len(), 3, "{id}: {example}");
+            let written = template
+                .materialize_raw_layout(&vec![0u8; size], &values, 0)
+                .expect("example write");
+            let record = ladder + 2 * 21;
+            let field = |at: usize, width: usize| {
+                let bytes = &written[record + at..record + at + width];
+                bytes.iter().rev().fold(0u64, |n, b| n << 8 | *b as u64)
+            };
+            assert_eq!(field(1, 4), 10_000, "{id}: ladder.2.spread");
+            assert_eq!(field(5, 8), 200_000_000_000_000, "{id}: ladder.2.remaining");
+            assert!((0..size).all(|i| written[i] == 0 || (record + 1..record + 21).contains(&i)));
+            let past = HashMap::from([("ladder.24.spread".to_string(), serde_json::json!(1))]);
+            assert!(
+                template.materialize_raw_layout(&written, &past, 0).is_err(),
+                "{id}"
+            );
         }
     }
 

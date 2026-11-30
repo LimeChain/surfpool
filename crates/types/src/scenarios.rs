@@ -319,6 +319,10 @@ pub struct Property {
     /// Raw-layout only: how this field's bytes are produced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding: Option<RawEncoding>,
+    /// Raw-layout only: the field repeats in records, and a value key picks one by replacing the
+    /// path's `0` segment with its number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<RawIndex>,
 }
 
 impl Property {
@@ -332,6 +336,7 @@ impl Property {
             constant: None,
             offset: None,
             encoding: None,
+            index: None,
         }
     }
 
@@ -345,6 +350,7 @@ impl Property {
             constant: Some(constant.into()),
             offset: None,
             encoding: None,
+            index: None,
         }
     }
 
@@ -942,6 +948,9 @@ pub enum YamlProperty {
         /// Raw-layout only: how this field's bytes are produced
         #[serde(default)]
         encoding: Option<RawEncoding>,
+        /// Raw-layout only: the records this field repeats in
+        #[serde(default)]
+        index: Option<RawIndex>,
         /// For dynamic_ref type: the MCP tool whose result supplies the options
         #[serde(default)]
         source: Option<String>,
@@ -965,6 +974,7 @@ impl TryFrom<YamlProperty> for Property {
                 constant,
                 offset,
                 encoding,
+                index,
                 source,
                 value_type,
             } => {
@@ -978,6 +988,7 @@ impl TryFrom<YamlProperty> for Property {
                     constant,
                     offset,
                     encoding,
+                    index,
                 })
             }
         }
@@ -1112,6 +1123,13 @@ pub enum RawEncoding {
     I64Xor {
         mask: u64,
     },
+    /// A logical unsigned 64-bit value XORed with `mask`, written to `count` slots, `stride` bytes
+    /// apart: [`RawEncoding::U64Xor`] repeated like [`RawEncoding::U64Strided`].
+    U64XorStrided {
+        count: usize,
+        stride: usize,
+        mask: u64,
+    },
     /// A base58 pubkey, written as 32 bytes.
     Bytes32,
     /// The slot the override materializes at, plus the supplied signed offset. `lead` is used only
@@ -1127,6 +1145,46 @@ pub enum RawEncoding {
     },
 }
 
+/// `count` records `stride` bytes apart, the first at the property's offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawIndex {
+    pub count: usize,
+    pub stride: usize,
+}
+
+fn is_record_segment(segment: &str) -> bool {
+    !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit())
+}
+
+impl Property {
+    /// The record `key` picks when it is this indexed property's path with another number in place
+    /// of the `0` segment; `None` when `key` has another shape.
+    fn record_of(&self, key: &str) -> Option<Result<usize, String>> {
+        let RawIndex { count, .. } = self.index?;
+        let path: Vec<&str> = self.path.split('.').collect();
+        let key_segments: Vec<&str> = key.split('.').collect();
+        let at = path.iter().position(|segment| is_record_segment(segment))?;
+        let same_shape = path.len() == key_segments.len()
+            && (0..path.len()).all(|i| i == at || path[i] == key_segments[i]);
+        if !same_shape {
+            return None;
+        }
+        let number = key_segments[at];
+        // One spelling per record, so two keys in one override cannot race for the same bytes.
+        let record = number
+            .parse::<usize>()
+            .ok()
+            .filter(|record| *record < count && record.to_string() == number);
+        Some(record.ok_or_else(|| {
+            format!(
+                "'{key}' picks record '{number}' of '{}', which has records 0 to {}",
+                self.path,
+                count - 1
+            )
+        }))
+    }
+}
+
 impl RawEncoding {
     /// Byte width of this encoding.
     pub fn width(&self) -> usize {
@@ -1137,6 +1195,7 @@ impl RawEncoding {
             RawEncoding::U64
             | RawEncoding::U64Strided { .. }
             | RawEncoding::U64Xor { .. }
+            | RawEncoding::U64XorStrided { .. }
             | RawEncoding::I64
             | RawEncoding::I64Xor { .. }
             | RawEncoding::Slot { .. }
@@ -1153,7 +1212,8 @@ impl RawEncoding {
     pub fn placements(&self) -> (usize, usize) {
         match self {
             RawEncoding::I32Strided { count, stride }
-            | RawEncoding::U64Strided { count, stride } => (*count, *stride),
+            | RawEncoding::U64Strided { count, stride }
+            | RawEncoding::U64XorStrided { count, stride, .. } => (*count, *stride),
             other => (1, other.width()),
         }
     }
@@ -1191,7 +1251,7 @@ impl RawEncoding {
             RawEncoding::U16 => int!(u16, "u16"),
             RawEncoding::U32 => int!(u32, "u32"),
             RawEncoding::U64 | RawEncoding::U64Strided { .. } => int!(u64, "u64"),
-            RawEncoding::U64Xor { mask } => {
+            RawEncoding::U64Xor { mask } | RawEncoding::U64XorStrided { mask, .. } => {
                 let d = digits("u64")?;
                 (d.parse::<u64>()
                     .map_err(|e| format!("invalid u64: '{d}': {e}"))?
@@ -1278,6 +1338,26 @@ impl OverrideTemplate {
                     property.path
                 ));
             }
+            if property.index.is_some() {
+                let numbers: Vec<&str> = property
+                    .path
+                    .split('.')
+                    .filter(|segment| is_record_segment(segment))
+                    .collect();
+                if numbers != ["0"] {
+                    return Err(format!(
+                        "indexed raw-layout property '{}' needs exactly one number in its path, \
+                         written 0",
+                        property.path
+                    ));
+                }
+                if !property.is_field() {
+                    return Err(format!(
+                        "indexed raw-layout property '{}' must be a field",
+                        property.path
+                    ));
+                }
+            }
 
             // Constant references select PDA seeds or catalog values; they are not account writes.
             if property.is_constant_ref() {
@@ -1330,7 +1410,16 @@ impl OverrideTemplate {
                     property.path
                 )
             })?;
-            let (count, stride) = encoding.placements();
+            let (count, stride) = match (property.index, encoding.placements()) {
+                (Some(_), (count, _)) if count != 1 => {
+                    return Err(format!(
+                        "indexed raw-layout property '{}' must not use a strided encoding",
+                        property.path
+                    ));
+                }
+                (Some(RawIndex { count, stride }), _) => (count, stride),
+                (None, placements) => placements,
+            };
             if count == 0 {
                 return Err(format!(
                     "writable raw-layout property '{}' has zero placements",
@@ -1390,15 +1479,22 @@ impl OverrideTemplate {
 
         let mut out = data.to_vec();
         for (name, value) in values {
-            let property = self
+            let (property, record) = self
                 .properties
                 .iter()
                 .find(|p| &p.path == name)
+                .map(|p| (p, Ok(0)))
+                .or_else(|| {
+                    self.properties
+                        .iter()
+                        .find_map(|p| Some((p, p.record_of(name)?)))
+                })
                 .ok_or_else(|| format!("'{name}' is not a property of this raw-layout template"))?;
             let (Some(offset), Some(encoding)) = (property.offset, property.encoding.as_ref())
             else {
                 return Err(format!("property '{name}' has no offset or encoding"));
             };
+            let offset = offset + record? * property.index.map_or(0, |index| index.stride);
             let bytes = encoding.encode(value, target_slot)?;
             let (count, stride) = encoding.placements();
             for i in 0..count {
@@ -2397,6 +2493,69 @@ templates:
     }
 
     #[test]
+    fn u64_xor_strided_masks_every_slot_and_nothing_between() {
+        use super::{Property, RawEncoding};
+        let mask = 0x0199_76b9_5796;
+        let encoding = RawEncoding::U64XorStrided {
+            count: 3,
+            stride: 32,
+            mask,
+        };
+        let bytes = encoding
+            .encode(&json!(1_795_622_447_080u64), 0)
+            .expect("masked u64");
+        assert_eq!(
+            u64::from_le_bytes(bytes.try_into().unwrap()),
+            1_795_622_447_080 ^ mask
+        );
+        assert_eq!(encoding.width(), 8);
+        assert_eq!(encoding.placements(), (3, 32));
+        assert_eq!(
+            serde_json::from_value::<RawEncoding>(
+                json!({ "u64_xor_strided": { "count": 3, "stride": 32, "mask": mask } })
+            )
+            .expect("snake_case wire format"),
+            encoding
+        );
+
+        let mut property = Property::field("published".to_string());
+        property.offset = Some(24);
+        property.encoding = Some(encoding);
+        let template = raw_template(vec![property]);
+        let original = vec![0xa5; 96];
+        let out = template
+            .materialize_raw_layout(
+                &original,
+                &HashMap::from([("published".to_string(), json!("1795622447080"))]),
+                0,
+            )
+            .expect("strided masked write");
+        for i in 0..out.len() {
+            let slot = (i >= 24).then(|| (i - 24) / 32).filter(|slot| *slot < 3);
+            match slot {
+                Some(slot) if i - 24 - slot * 32 < 8 => {
+                    let at = 24 + slot * 32;
+                    assert_eq!(word_at(&out, at), 1_795_622_447_080 ^ mask, "slot {slot}");
+                }
+                _ => assert_eq!(out[i], original[i], "unexpected write at byte {i}"),
+            }
+        }
+
+        let err = template
+            .materialize_raw_layout(
+                &original[..90],
+                &HashMap::from([("published".to_string(), json!(1))]),
+                0,
+            )
+            .expect_err("a run crossing the end must be refused");
+        assert!(err.contains("exceeds"), "unexpected error: {err}");
+    }
+
+    fn word_at(data: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(data[at..at + 8].try_into().unwrap())
+    }
+
+    #[test]
     fn i32_strided_rejects_a_run_that_leaves_the_account() {
         use super::RawEncoding;
         let mut property = Property::field("ticks".to_string());
@@ -2549,6 +2708,176 @@ templates:
         );
     }
 
+    fn indexed(path: &str, offset: usize, count: usize, stride: usize) -> Property {
+        let mut property = Property::field(path);
+        property.offset = Some(offset);
+        property.encoding = Some(super::RawEncoding::U64Xor { mask: 0xbe46 });
+        property.index = Some(super::RawIndex { count, stride });
+        property
+    }
+
+    #[test]
+    fn indexed_property_writes_only_the_records_its_keys_pick() {
+        let template = raw_template(vec![indexed("prices.0.price", 210, 96, 32)]);
+        let original = vec![0xa5; 4144];
+        let out = template
+            .materialize_raw_layout(
+                &original,
+                &HashMap::from([
+                    ("prices.7.price".to_string(), json!(11)),
+                    ("prices.95.price".to_string(), json!("13")),
+                ]),
+                0,
+            )
+            .expect("two records in one override");
+        let written = [(210 + 32 * 7, 11), (210 + 32 * 95, 13)];
+        for (at, value) in written {
+            assert_eq!(word_at(&out, at), value ^ 0xbe46, "record at {at}");
+        }
+        for i in 0..out.len() {
+            if !written.iter().any(|(at, _)| (*at..at + 8).contains(&i)) {
+                assert_eq!(out[i], original[i], "unexpected write at byte {i}");
+            }
+        }
+
+        let first = template
+            .materialize_raw_layout(
+                &original,
+                &HashMap::from([("prices.0.price".to_string(), json!(1))]),
+                0,
+            )
+            .expect("the path itself picks record 0");
+        assert_eq!(word_at(&first, 210), 1 ^ 0xbe46);
+    }
+
+    #[test]
+    fn indexed_property_rejects_keys_outside_its_records() {
+        let template = raw_template(vec![indexed("prices.0.price", 210, 96, 32)]);
+        let write = |key: &str| {
+            template
+                .materialize_raw_layout(
+                    &[0u8; 4144],
+                    &HashMap::from([(key.to_string(), json!(1))]),
+                    0,
+                )
+                .expect_err(key)
+        };
+        for key in [
+            "prices.96.price",
+            "prices.x.price",
+            "prices.01.price",
+            "prices.+1.price",
+        ] {
+            let err = write(key);
+            assert!(err.contains(&format!("'{key}'")), "{err}");
+            assert!(err.contains("records 0 to 95"), "{err}");
+        }
+        for key in [
+            "prices.7.scale",
+            "prices.7",
+            "prices.7.price.value",
+            "price",
+        ] {
+            let err = write(key);
+            assert!(
+                err.contains("is not a property of this raw-layout template"),
+                "{key}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_property_is_validated_at_load() {
+        use super::{PropertyKind, RawEncoding};
+
+        let mut strided = indexed("prices.0.price", 0, 4, 32);
+        strided.encoding = Some(RawEncoding::U64Strided {
+            count: 2,
+            stride: 8,
+        });
+        let mut selector = Property::constant_ref("prices.0.mint", "mints");
+        selector.index = Some(super::RawIndex {
+            count: 4,
+            stride: 32,
+        });
+        let input = Property {
+            kind: PropertyKind::Input {
+                value_type: anchor_lang_idl::types::IdlType::U64,
+            },
+            ..indexed("prices.0.target", 0, 4, 32)
+        };
+        let cases = [
+            (indexed("price", 0, 4, 32), "exactly one number"),
+            (indexed("prices.1.price", 0, 4, 32), "exactly one number"),
+            (indexed("rows.0.prices.0", 0, 4, 32), "exactly one number"),
+            (indexed("prices.0.price", 0, 0, 32), "zero placements"),
+            (
+                indexed("prices.0.price", 0, 4, 4),
+                "smaller than its 8 byte width",
+            ),
+            (strided, "must not use a strided encoding"),
+            (selector, "must be a field"),
+            (input, "must be a field"),
+        ];
+        for (property, expected) in cases {
+            let path = property.path.clone();
+            let err = raw_template(vec![property])
+                .validate_raw_layout()
+                .expect_err(&path);
+            assert!(err.contains(expected), "{path}: {err}");
+        }
+    }
+
+    #[test]
+    fn indexed_property_claims_every_record_against_overlaps() {
+        use super::RawEncoding;
+
+        raw_template(vec![
+            indexed("prices.0.price", 210, 96, 32),
+            indexed("prices.0.scale", 218, 96, 32),
+        ])
+        .validate_raw_layout()
+        .expect("interleaved records do not overlap");
+
+        let err = raw_template(vec![
+            indexed("prices.0.price", 210, 96, 32),
+            indexed("prices.0.scale", 214, 96, 32),
+        ])
+        .validate_raw_layout()
+        .expect_err("records four bytes apart overlap");
+        assert!(err.contains("overlap"), "{err}");
+
+        let mut late = Property::field("late");
+        late.offset = Some(210 + 32 * 95 + 4);
+        late.encoding = Some(RawEncoding::U32);
+        let err = raw_template(vec![indexed("prices.0.price", 210, 96, 32), late])
+            .validate_raw_layout()
+            .expect_err("the last record is claimed too");
+        assert!(err.contains("'late'"), "{err}");
+    }
+
+    #[test]
+    fn index_is_absent_from_the_wire_unless_set() {
+        let mut plain = Property::field("amount");
+        plain.offset = Some(64);
+        plain.encoding = Some(super::RawEncoding::U64);
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({"path": "amount", "type": "field", "offset": 64, "encoding": "u64"})
+        );
+
+        let yaml: super::YamlProperty = serde_yaml::from_str(
+            "{ path: prices.0.price, offset: 210, index: { count: 96, stride: 32 }, \
+             encoding: { u64_xor: { mask: 48710 } } }",
+        )
+        .expect("indexed yaml property");
+        let property = Property::try_from(yaml).expect("indexed property");
+        assert_eq!(property, indexed("prices.0.price", 210, 96, 32));
+        let json = serde_json::to_value(&property).unwrap();
+        assert_eq!(json["index"], json!({"count": 96, "stride": 32}));
+        assert_eq!(serde_json::from_value::<Property>(json).unwrap(), property);
+    }
+
     #[test]
     fn u16_be_ref_rejects_out_of_range_values() {
         let seed = PdaSeed::U16BeRef("index".to_string());
@@ -2654,6 +2983,7 @@ templates:
                 constant: None,
                 offset: None,
                 encoding: None,
+                index: None,
                 source: None,
                 value_type: None,
             };

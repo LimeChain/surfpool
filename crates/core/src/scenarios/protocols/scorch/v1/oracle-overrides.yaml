@@ -1,0 +1,71 @@
+protocol: Scorch
+# Scorch ships no program semver; these offsets describe its 4144-byte oracle.
+version: v1
+account_type: Oracle
+
+raw_layout: true
+
+tags:
+  - pmm
+  - prop-amm
+  - swap
+
+keep_alive:
+  - template: scorch-oracle-publication
+    address: { type: pubkey, value: 'HLixVmXdBqzP1sXT9au4BHcvUjDgx5ev16cEJdd9tUSM' }
+    values: { slot: $slot, publication_time_ms: $unix_ms }
+
+templates:
+  - id: scorch-oracle-price
+    name: Override Oracle Price
+    description: Move the oracle price Scorch quotes one token at, on every Scorch pair of the token
+    idl_account_name: Oracle
+    address:
+      type: pubkey
+      value: 'HLixVmXdBqzP1sXT9au4BHcvUjDgx5ev16cEJdd9tUSM'
+    properties:
+      - path: prices.0.price
+        offset: 210
+        index: { count: 96, stride: 32 }
+        encoding: { u64_xor: { mask: 13710777368182910147 } }
+        label: Price
+        description: >-
+          The token's oracle price times 131072, in the row of its asset index: replace the 0 with
+          the index. USD per smallest unit is price / 131072 / (scale * 10^10).
+    llm_context: |
+      Scorch prices every swap from one oracle, HLixVmXdBqzP1sXT9au4BHcvUjDgx5ev16cEJdd9tUSM, which
+      is this template's default account. Each token has a row in it, picked by its asset index.
+
+      FINDING THE ROW:
+      1. Resolve the token symbol with get_token_address; it also returns the mint's decimals.
+      2. Call Solana JSON-RPC getProgramAccounts with two positional params: the program id string
+         "ojh19ojaKduoJZuaJADhcVGp4xt1TcdAvZmpVsCorch", then
+         {"encoding":"base64","dataSlice":{"offset":14,"length":2},"filters":[{"dataSize":624},
+         {"memcmp":{"offset":16,"bytes":"<mint>"}}]}. The data is the asset index i, a
+         little-endian u16: "BQA=" is 5 and "LAA=" is 44. No result means Scorch does not list
+         that token.
+      3. Replace the 0 in the property path with i: index 5 writes prices.5.price.
+      4. Read the row's scale with getAccountInfo on the oracle, encoding "base64" and dataSlice
+         {"offset":<218 + 32 * i>,"length":8}. It is a little-endian u64, a power of ten:
+         "AQAAAAAAAAA=" is 1, "ZAAAAAAAAAA=" is 100 and "ECcAAAAAAAA=" is 10000.
+      5. Keep the default account and set fetchBeforeUse: true to pull the oracle from upstream
+         first; false only for a later override that builds on state an earlier override in the
+         same scenario prepared, such as another token's price: a fetch puts every row back.
+         Neither the oracle nor the index is an override value.
+
+      CONVERSION:
+        value = round(usd_per_whole_token * scale * 10^10 / 10^decimals) * 131072
+      Pass it as a decimal string. The rounded part must stay below 2^47 (140737488355328), so the
+      value stays below 2^64. A value not multiplied by 131072 is read as a price far too large
+      and every swap of the token fails with custom error 5895 (0x1707). A value of "0" prices the
+      token at nothing: a sale of it pays 0 and a purchase of it fails with custom error 5894.
+      EXAMPLE - SOL (9 decimals, scale 10000) at $140:
+        round(140 * 10000 * 10^10 / 10^9) = 14000000, and 14000000 * 131072 = 1835008000000, so
+        prices.<i>.price: "1835008000000"
+
+      ONE PRICE, EVERY PAIR: every Scorch pair of the token reads this row, so a change moves all of
+      them, SOL/USDC and SOL/USDT alike. Say so in your answer.
+
+      THE BAND STILL APPLIES: Scorch checks each fill against the two tokens' reference prices and
+      refuses one more than the band (30% on live tokens) away with custom error 5465 (0x1559). For
+      a larger move, also set the token's reference_price to the new price with scorch-price-band.
