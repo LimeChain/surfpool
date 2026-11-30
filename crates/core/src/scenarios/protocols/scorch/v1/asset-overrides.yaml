@@ -73,14 +73,77 @@ templates:
       UNIT: millionths, so 100 is 1 bp and 10000 is 1%.
 
       The spreads are the token's first size tier, which prices small trades (up to a few hundred
-      USD on live tokens). Larger trades also price from the token's later tiers, which this
-      template leaves as stored. A token whose asset bytes 88 and 109 are 0 has no tiers, and its
-      spreads change nothing.
+      USD on live tokens). Larger trades also price from the token's later tiers, which
+      scorch-asset-size-impact changes. A token whose asset bytes 88 and 109 are 0 has no tiers,
+      and its spreads change nothing.
 
       EXAMPLE - make selling SOL 1% worse on every SOL pair that prices from its assets, on SOL's
       asset account:
         sale_spread: 10000
       Leave fee and purchase_spread out to keep them as stored.
+
+  - id: scorch-asset-size-impact
+    name: Override Asset Spread by Trade Size
+    description: Change how much larger trades of one token cost, tier by tier, on every Scorch pair that prices from its assets
+    idl_account_name: AssetConfig
+    address:
+      type: pubkey
+    properties:
+      - path: ladder.0.spread
+        offset: 89
+        index: { count: 24, stride: 21 }
+        encoding: u32
+        label: Tier spread
+        description: >-
+          Millionths taken off the part of a trade that this record fills; 10000 is 1%. The entry,
+          the number in the path, picks one of the 24 records. A trade fills the records of its
+          direction in order: live accounts keep sales of this token in the even records and its
+          purchases in the odd ones.
+      - path: ladder.0.remaining
+        offset: 93
+        index: { count: 24, stride: 21 }
+        encoding: u64
+        label: Tier remaining
+        description: >-
+          USD times 10^10 that this record can still fill, over all swaps; $50 is 500000000000. Every
+          swap lowers it by what it takes. Keep it at least cap.
+      - path: ladder.0.cap
+        offset: 101
+        index: { count: 24, stride: 21 }
+        encoding: u64
+        label: Tier cap
+        description: >-
+          USD times 10^10 that one swap takes from this record at most; $50 is 500000000000. The rest
+          of the trade moves to the next record of the same direction.
+    llm_context: |
+      THE LADDER: up to 24 records of 21 bytes from byte 88. Record k starts at 88 + 21k: side u8
+      (1 sale of this token, 2 purchase of it, 0 ends the ladder), spread u32, remaining u64, cap
+      u64, little-endian. Read them with getAccountInfo, encoding "base64" and dataSlice
+      {"offset":88,"length":504}. The side bytes are read only.
+
+      PICK RECORDS BY THEIR SIDE BYTE. On live accounts today sale tier n is record 2(n-1) and
+      purchase tier n is record 2(n-1)+1, but check the side byte. Replace the 0 in a path with k;
+      one override can carry several records, such as ladder.2.spread and ladder.4.spread. k of 24
+      or more is refused.
+
+      HOW A TRADE FILLS, on a pair whose byte 154 is "AA==": a swap from X to Y fills X's sale
+      records, then Y's purchase records, each in record order. Every record takes at most
+      min(remaining, cap) of the trade's value, prices that slice at 1 + spread / 10^6 times the
+      price, and lowers its remaining by the slice. The value is the sold token's oracle price
+      times the amount, and for Y's records what is left after X's spreads.
+      UNIT: spread in millionths; remaining and cap in USD times 10^10 times the oracle's u64 at
+      byte 194 (1 today), so $50 is 500000000000.
+
+      A trade larger than its side's records fails with custom error 5889 (0x1701).
+      KEEP remaining AT LEAST cap: a cap above remaining changes nothing. Every swap lowers
+      remaining and nothing refills it on a surfnet, so raise remaining to keep a tier open.
+      The last tier of each side is a placeholder (spread 500000, sizes 0): leave it unless a 50%
+      tier is wanted. On a pair whose byte 154 is "AQ==" use scorch-pair-size-impact instead.
+
+      EXAMPLE - SOL's second sale tier at 1%, with room for $20,000 of sales, $5,000 per swap:
+        ladder.2.spread: 10000
+        ladder.2.remaining: "200000000000000"
+        ladder.2.cap: "50000000000000"
 
   - id: scorch-price-band
     name: Override Price Band

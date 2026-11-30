@@ -71,7 +71,10 @@ const OUT_OF_BAND: u32 = 5465;
 const BAD_PRICE: u32 = 5895;
 /// The bought token has an oracle price of 0.
 const NO_PRICE: u32 = 5894;
+/// The bought token's vault, or the ladder side the trade fills, cannot cover the output.
 const VAULT_SHORT: u32 = 5889;
+/// A ladder record with a side of 3 or more.
+const MALFORMED: InstructionError = InstructionError::InvalidArgument;
 
 /// The largest trade the tests send; smaller when a ladder's first tier ends earlier.
 const TRADE_USD: f64 = 50.0;
@@ -562,8 +565,20 @@ fn swap_at(
     state: &State,
     input: usize,
     amount_in: u64,
-    (slot, unix_ms): (u64, u64),
+    clock: (u64, u64),
 ) -> Result<u64, TransactionError> {
+    swap_into(live, pair, state, input, amount_in, clock).map(|(output, _)| output)
+}
+
+/// `swap_at`, also returning the accounts as the swap left them.
+fn swap_into(
+    live: &Live,
+    pair: &Pair,
+    state: &State,
+    input: usize,
+    amount_in: u64,
+    (slot, unix_ms): (u64, u64),
+) -> Result<(u64, State), TransactionError> {
     let output = 1 - input;
     let mut svm = LiteSVM::new()
         .with_sigverify(false)
@@ -637,7 +652,14 @@ fn swap_at(
         message,
     };
     svm.send_transaction(tx).map_err(|failed| failed.err)?;
-    Ok(amount(&svm.get_account(&user_out).unwrap().data))
+    let read = |key: &Pubkey| svm.get_account(key).unwrap().data;
+    let after = State {
+        oracle: read(&ORACLE),
+        pair: read(&pair.address),
+        assets: [read(&pair.assets[0].0), read(&pair.assets[1].0)],
+        vaults: [read(&pair.vaults[0].0), read(&pair.vaults[1].0)],
+    };
+    Ok((amount(&read(&user_out)), after))
 }
 
 /// The amount of token `input` the tests sell on `pair`, read from upstream state.
@@ -669,12 +691,15 @@ fn fill(result: Result<u64, TransactionError>, context: &str) -> u64 {
     result.unwrap_or_else(|e| panic!("{context}: {e:?}"))
 }
 
-fn values(entries: &[(&str, Value)]) -> HashMap<String, Value> {
+fn values(entries: &[(impl AsRef<str>, Value)]) -> HashMap<String, Value> {
     entries
         .iter()
-        .map(|(key, value)| ((*key).to_string(), value.clone()))
+        .map(|(key, value)| (key.as_ref().to_string(), value.clone()))
         .collect()
 }
+
+const UNCHANGED: [(&str, Value); 0] = [];
+const TIER_FIELDS: [&str; 3] = ["spread", "remaining", "cap"];
 
 fn spreads(fee: u64, sale: u64, purchase: u64) -> [(&'static str, Value); 3] {
     [
@@ -684,7 +709,7 @@ fn spreads(fee: u64, sale: u64, purchase: u64) -> [(&'static str, Value); 3] {
     ]
 }
 
-fn apply_raw(id: &str, data: &[u8], entries: &[(&str, Value)]) -> Vec<u8> {
+fn apply_raw(id: &str, data: &[u8], entries: &[(impl AsRef<str>, Value)]) -> Vec<u8> {
     let template = template_registry()
         .get(id)
         .unwrap_or_else(|| panic!("missing {id}"));
@@ -803,6 +828,36 @@ async fn scorch_programs_vaults_and_oracle_match_the_chain() {
     }
 }
 
+/// A live ladder alternates sale and purchase records from record 0 and ends each side with a
+/// placeholder tier: spread 500000, no size. Size-impact template `id` writes only the spread,
+/// remaining and cap of the record a key names, the first and the last alike.
+fn assert_ladder(id: &str, data: &[u8], context: &str) {
+    let base = [ASSET_LADDER.start, PAIR_LADDER][(data.len() == PAIR_SIZE) as usize];
+    let fields = |d: &[u8], at: usize| (u32_at(d, at + 1), word(d, at + 5), word(d, at + 13));
+    let ladder = data[base..base + 24 * RECORD].chunks_exact(RECORD);
+    let records: Vec<&[u8]> = ladder.take_while(|record| record[0] != 0).collect();
+    for (k, record) in records.iter().enumerate() {
+        assert_eq!(record[0] as usize, 1 + k % 2, "{context}: {k}");
+    }
+    assert_eq!(records.len() % 2, 0, "{context}: ladder sides");
+    for tier in records.iter().rev().take(2) {
+        assert_eq!(fields(tier, 0), (500_000, 0, 0), "{context}");
+    }
+    assert_eq!(apply_raw(id, data, &UNCHANGED), data, "{context}");
+    for k in [0, 23] {
+        let at = base + k * RECORD;
+        let sized = apply_raw(id, data, &TIER_FIELDS.map(|f| (tier_key(k, f), json!(11))));
+        let record = at + 1..at + RECORD;
+        assert_only_within(data, &sized, &[record], context);
+        assert_eq!(fields(&sized, at), (11, 11, 11), "{context}: record {k}");
+    }
+}
+
+/// The size-impact key of `field` in ladder record `k`.
+fn tier_key(k: usize, field: &str) -> String {
+    format!("ladder.{k}.{field}")
+}
+
 /// Every template writes only its own bytes on every live account, and the layouts they write
 /// into still carry the markers the offsets were proven on.
 #[tokio::test]
@@ -813,10 +868,7 @@ async fn scorch_templates_write_only_proven_bytes_on_every_live_account() {
         let context = format!("asset {key}");
         let decimals = live.token_accounts[&pubkey_at(data, 16)].data[44];
         assert_eq!(data[0], 1, "{context} tag");
-        assert!(
-            [(1, 2), (0, 0)].contains(&(data[88], data[109])),
-            "{context}: the first ladder records are a sale and a purchase, or empty"
-        );
+        assert_ladder("scorch-asset-size-impact", data, &context);
         assert_eq!((data[592], data[615]), (6, decimals), "{context} extension");
         for id in [
             "scorch-asset-spread",
@@ -824,7 +876,7 @@ async fn scorch_templates_write_only_proven_bytes_on_every_live_account() {
             "scorch-asset-status",
         ] {
             assert_eq!(
-                apply_raw(id, data, &[]),
+                apply_raw(id, data, &UNCHANGED),
                 *data,
                 "{id} must round-trip {context}"
             );
@@ -883,12 +935,11 @@ async fn scorch_templates_write_only_proven_bytes_on_every_live_account() {
                 NO_FEE,
                 "{context}: no ladder and no fee of its own"
             );
-        } else {
-            assert_eq!((data[154], data[175]), (1, 2), "{context} ladder");
         }
+        assert_ladder("scorch-pair-size-impact", data, &context);
         for id in ["scorch-pair-spread", "scorch-pair-status"] {
             assert_eq!(
-                apply_raw(id, data, &[]),
+                apply_raw(id, data, &UNCHANGED),
                 *data,
                 "{id} must round-trip {context}"
             );
@@ -1623,6 +1674,12 @@ async fn scorch_every_written_field_is_pinned_to_its_offset() {
     };
     let outside = marked(banded.usd(0) / 1.31);
     let deep = json!((1u64 << 56) + 12_345);
+    // Sale tier 2 at 10%, so a size that pushes part of the test trade past tier 1 shows.
+    let (mut tiered, mut tiered_asset) = (State::of(&live, own), State::of(&live, shared));
+    let wide = [(tier_key(2, "spread"), json!(100_000))];
+    tiered.pair = apply_raw("scorch-pair-size-impact", &tiered.pair, &wide);
+    tiered_asset.assets[0] = apply_raw("scorch-asset-size-impact", &tiered_asset.assets[0], &wide);
+    let five = || json!(50_000_000_000u64);
     let mut cases = vec![
         field("scorch-asset-spread", "fee", json!(10_000)),
         field("scorch-asset-spread", "sale_spread", json!(10_000)),
@@ -1635,6 +1692,17 @@ async fn scorch_every_written_field_is_pinned_to_its_offset() {
         field("scorch-pair-spread", "purchase_spread", json!(10_000)).on(&live, own, 1),
         field("scorch-pair-status", "status", json!(0)).on(&live, own, 0),
         field("scorch-vault-balance", "amount", deep),
+        field("scorch-asset-size-impact", "ladder.0.spread", json!(10_000)),
+        field("scorch-asset-size-impact", "ladder.0.remaining", five())
+            .with_state(tiered_asset.clone()),
+        field("scorch-asset-size-impact", "ladder.0.cap", five()).with_state(tiered_asset),
+        field("scorch-pair-size-impact", "ladder.0.spread", json!(10_000)).on(&live, own, 1),
+        field("scorch-pair-size-impact", "ladder.0.remaining", five())
+            .on(&live, own, 0)
+            .with_state(tiered.clone()),
+        field("scorch-pair-size-impact", "ladder.0.cap", five())
+            .on(&live, own, 0)
+            .with_state(tiered),
         field(PUBLICATION, "slot", json!(later(own).0)).on(&live, own, 0),
         field(PUBLICATION, "publication_time_ms", json!(later(own).1))
             .on(&live, own, 0)
@@ -1663,17 +1731,17 @@ async fn scorch_every_written_field_is_pinned_to_its_offset() {
         let context = format!("{id}:{path} on {} input {input}", pair.label());
         let key = match path {
             "prices.0.price" => price_key(state.index(input)),
-            _ => path.to_string(),
+            // The first tier of the side the trade fills: record 0 sells, record 1 buys.
+            _ => path.replace(".0.", &format!(".{input}.")),
         };
         let run = |template: &OverrideTemplate| {
             let mut state = state.clone();
             let bytes = match id {
                 // A purchase spread prices the bought token.
                 "scorch-asset-spread" if path == "purchase_spread" => &mut state.assets[1 - input],
-                "scorch-asset-spread" | "scorch-price-band" | "scorch-asset-status" => {
-                    &mut state.assets[input]
-                }
-                "scorch-pair-spread" | "scorch-pair-status" => &mut state.pair,
+                "scorch-price-band" => &mut state.assets[input],
+                asset if asset.starts_with("scorch-asset") => &mut state.assets[input],
+                pair if pair.starts_with("scorch-pair") => &mut state.pair,
                 "scorch-vault-balance" => &mut state.vaults[1 - input],
                 _ => &mut state.oracle,
             };
@@ -1728,4 +1796,203 @@ async fn scorch_every_written_field_is_pinned_to_its_offset() {
         refused(OUT_OF_BAND),
         "reference bit 96 must count"
     );
+}
+
+/// The oracle's u64 at byte 194: ladder sizes are USD times 10^10 times it.
+const SIZE_UNIT: usize = 194;
+/// `[side u8: 1 sale, 2 purchase, 0 ends][spread u32][remaining u64][cap u64]`, up to 24.
+const RECORD: usize = 21;
+const ASSET_LADDER: Range<usize> = 88..592;
+/// A sale on a pair without its own ladder pays 10^-10 USD units: price 10^6 at scale 10^6.
+const USD: (u64, u64, u64) = (1_000_000, 1_000_000, u64::MAX);
+
+/// The ladders a trade of token `input` fills, with the side it takes: the pair's own, or the
+/// sold token's sale records and then the bought token's purchase records.
+fn legs(state: &mut State, input: usize) -> Vec<(&mut [u8], u8)> {
+    let (pair, [first, second]) = (&mut state.pair, &mut state.assets);
+    if pair[PAIR_LADDER] != 0 {
+        return vec![(&mut pair[PAIR_LADDER..], input as u8 + 1)];
+    }
+    let mut assets = [first, second];
+    assets.rotate_left(input);
+    let [sold, bought] = assets;
+    vec![(&mut sold[ASSET_LADDER], 1), (&mut bought[ASSET_LADDER], 2)]
+}
+
+/// Fills `value` from the `side` records in record order, paying a token of oracle `price` per
+/// `scale` out of `vault`. A record takes the smallest of what is left, its remaining size, its
+/// cap and what the vault can pay, prices that slice at `price × (1 + spread)` rounded up, and
+/// keeps its remaining size minus the slice.
+fn fill_side(
+    ladder: &mut [u8],
+    (side, value, unit): (u8, u64, u64),
+    (price, scale, mut vault): (u64, u64, u64),
+) -> Result<u64, TransactionError> {
+    let (mut left, mut output) = (value, 0);
+    for record in ladder.chunks_exact_mut(RECORD) {
+        match record[0] {
+            _ if left == 0 => break,
+            0 => break,
+            3.. => return Err(TransactionError::InstructionError(0, MALFORMED)),
+            found if found != side => continue,
+            _ => {}
+        }
+        let price = price as u128 + (price as u128 * u32_at(record, 1) as u128).div_ceil(1_000_000);
+        let payable = (vault as u128).div_ceil(scale as u128) * price * unit as u128;
+        let sizes = word(record, 5).min(word(record, 13));
+        let slice = left.min(sizes).min(payable.min(u64::MAX as u128) as u64);
+        let paid = ((slice / unit) as u128 / price * scale as u128).min(vault as u128) as u64;
+        put(record, 5, word(record, 5) - slice);
+        (left, output, vault) = (left - slice, output + paid, vault - paid);
+    }
+    match left {
+        0 => Ok(output),
+        _ => refused(VAULT_SHORT),
+    }
+}
+
+/// Scorch's exact-in output for `amount_in` of token `input`, and the state the swap leaves. The
+/// value filled is the sold token's oracle price times the whole multiples of its scale sold.
+fn quote(state: &State, input: usize, amount_in: u64) -> Result<(u64, State), TransactionError> {
+    let (mut after, unit) = (state.clone(), word(&state.oracle, SIZE_UNIT));
+    let row = |side: usize| entry(state.index(side));
+    let [price, scale] = [0, 8].map(|at| word(&state.oracle, row(input) + at));
+    let value = decode_price(price) * (amount_in / scale) * unit;
+    let [price, scale] = [0, 8].map(|at| word(&state.oracle, row(1 - input) + at));
+    let bought = (decode_price(price), scale, amount(&state.vaults[1 - input]));
+    let output = match &mut legs(&mut after, input)[..] {
+        [(ladder, side)] => fill_side(ladder, (*side, value, unit), bought)?,
+        [(sold, sale), (paid, purchase)] => {
+            let usd = fill_side(sold, (*sale, value, unit), USD)?;
+            fill_side(paid, (*purchase, usd * unit, unit), bought)?
+        }
+        _ => unreachable!(),
+    };
+    let fee = match u32_at(&state.pair, 2) {
+        NO_FEE => u32_at(&state.assets[0], 2) + u32_at(&state.assets[1], 2),
+        fee => fee,
+    } as u128;
+    let output = output as u128 * (1_000_000 - fee) / 1_000_000;
+    Ok((output as u64, after))
+}
+
+/// The first and the summed sizes, in USD, of the records a trade of token `input` fills: the
+/// smaller over its ladders.
+fn ladder_usd(state: &State, input: usize) -> (f64, f64) {
+    let (mut state, usd) = (state.clone(), 1e10 * word(&state.oracle, SIZE_UNIT) as f64);
+    let (mut first, mut total) = (f64::MAX, f64::MAX);
+    for (ladder, side) in legs(&mut state, input) {
+        let records = ladder.chunks_exact(RECORD);
+        let ours = records.take_while(|r| r[0] != 0).filter(|r| r[0] == side);
+        let sizes: Vec<f64> = ours
+            .map(|r| word(r, 5).min(word(r, 13)) as f64 / usd)
+            .collect();
+        (first, total) = (first.min(sizes[0]), total.min(sizes.iter().sum()));
+    }
+    (first, total)
+}
+
+/// A trade fills its side's records slice by slice, each at its own spread, and takes each slice
+/// off the record's remaining size. `quote` predicts the output and the ladders the swap leaves to
+/// the unit, inside the first tier, across tiers and deep into the ladder; a trade past the last
+/// record is refused.
+#[tokio::test]
+async fn scorch_ladder_prices_each_slice_at_its_own_tier() {
+    let live = live().await;
+    let huge = [("amount", json!(u64::MAX / 4))];
+    for pair in [&live.own, &live.shared] {
+        let state = State::of(&live, pair);
+        let mut deep = state.clone();
+        for vault in &mut deep.vaults {
+            *vault = apply_raw("scorch-vault-balance", vault, &huge);
+        }
+        for input in 0..2 {
+            let (first, total) = ladder_usd(&state, input);
+            for (state, usd, fills) in [
+                (&state, state.trade_usd(), true),
+                (&state, 3.0 * first, true),
+                (&deep, 0.9 * total, true),
+                (&deep, 1.1 * total, false),
+            ] {
+                let context = format!("{} input {input}, ${usd:.2}", pair.label());
+                let amount_in = state.worth(input, usd);
+                let ladders = |(output, after): (u64, State)| (output, after.pair, after.assets);
+                let swapped = swap_into(&live, pair, state, input, amount_in, state.clock());
+                let quoted = quote(state, input, amount_in).map(ladders);
+                assert_eq!(swapped.is_ok(), fills, "{context}");
+                assert_eq!(swapped.map(ladders), quoted, "{context}");
+            }
+        }
+    }
+}
+
+/// The walk behind `quote`, written through `scorch-pair-size-impact`: one side's records in record
+/// order until the trade is filled. Swaps use a tier up until its remaining is raised again. Side
+/// bytes and the size unit, which no template writes, are edited by hand.
+#[tokio::test]
+async fn scorch_ladder_walks_its_side_in_record_order() {
+    let live = live().await;
+    let pair = &live.own;
+    let base = State::of(&live, pair);
+    let (first, _) = ladder_usd(&base, 0);
+    let (inside, across) = (base.worth(0, base.trade_usd()), base.worth(0, 3.0 * first));
+    let sized = |state: &State, entries: &[(String, Value)]| State {
+        pair: apply_raw("scorch-pair-size-impact", &state.pair, entries),
+        ..state.clone()
+    };
+    let cap = word(&base.pair, PAIR_LADDER + 13);
+    let wide = sized(&base, &[(tier_key(2, "spread"), json!(100_000))]);
+    let capped = sized(&wide, &[(tier_key(0, "cap"), json!(cap / 8))]);
+    let thin = sized(&base, &[(tier_key(0, "remaining"), json!(cap / 2))]);
+    let zeroed = |k| TIER_FIELDS.map(|f| (tier_key(k, f), json!(0)));
+    let other = sized(
+        &base,
+        &(1..24).step_by(2).flat_map(zeroed).collect::<Vec<_>>(),
+    );
+    let mut wide_first = wide.clone();
+    wide_first.pair[PAIR_LADDER..][..3 * RECORD].rotate_left(2 * RECORD);
+    let side = |record: usize, side: u8| {
+        let mut state = base.clone();
+        state.pair[PAIR_LADDER + record * RECORD] = side;
+        state
+    };
+    let mut unit = base.clone();
+    put(&mut unit.oracle, SIZE_UNIT, 2);
+    let swap = |state: &State, amount_in| swap_at(&live, pair, state, 0, amount_in, state.clock());
+    let quoted = |state: &State, amount_in| quote(state, 0, amount_in).map(|(output, _)| output);
+    for (what, state, amount_in, moves) in [
+        ("purchase records zeroed", &other, across, false),
+        ("sale tier 2 at 10%", &wide, inside, false),
+        ("sale tier 2 at 10%", &wide, across, true),
+        ("sale tier 1 cap below the trade", &capped, inside, true),
+        ("sale tier 2 at 10%, moved first", &wide_first, inside, true),
+        ("sale tier 1 at half its remaining", &thin, across, true),
+        ("side 3 on purchase tier 1", &side(1, 3), inside, false),
+        ("side 3 on purchase tier 1", &side(1, 3), across, true),
+        ("side 0 on sale tier 2", &side(2, 0), across, true),
+        ("size unit 2", &unit, across, true),
+    ] {
+        let context = format!("{}: {what}, amount {amount_in}", pair.label());
+        let result = swap(state, amount_in);
+        assert_eq!(result, quoted(state, amount_in), "{context}");
+        let moved = result != swap(&base, amount_in);
+        assert_eq!(moved, moves, "{context}: {result:?}");
+    }
+
+    // Swaps of one first-tier size each, chained, run tier 1 dry; raising remaining reopens it.
+    let (amount_in, remaining) = (base.worth(0, first), word(&wide.pair, PAIR_LADDER + 5));
+    let (mut state, mut outputs) = (wide.clone(), Vec::new());
+    for _ in 0..=remaining / cap {
+        let (output, after) = swap_into(&live, pair, &state, 0, amount_in, state.clock()).unwrap();
+        assert_eq!(
+            Ok(output),
+            quoted(&state, amount_in),
+            "swap {}",
+            outputs.len()
+        );
+        (state, outputs) = (after, [outputs, vec![output]].concat());
+    }
+    assert!(outputs.last() < outputs.first(), "{outputs:?}");
+    let refilled = sized(&state, &[(tier_key(0, "remaining"), json!(remaining))]);
+    assert_eq!(swap(&refilled, amount_in), Ok(outputs[0]), "{outputs:?}");
 }

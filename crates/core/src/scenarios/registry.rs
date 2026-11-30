@@ -910,11 +910,11 @@ templates:
         // Pyth (1) + Jupiter (1) + Raydium CLMM (1) + Raydium AMM v4 (4) + Meteora (2)
         // + Kamino (Lend 17, Scope 3, Farms 5, Swap 2, Vault 5, Liquidity 4 = 36)
         // + Whirlpool (6) + SPL Token (2) + Pump (2) + PumpSwap (3) + GoonFi (4) + HumidiFi (3)
-        // + SolFi (4) + BisonFi (3) + Scorch (7) + Phoenix Eternal (19) = 98
+        // + SolFi (4) + BisonFi (3) + Scorch (9) + Phoenix Eternal (19) = 100
         assert_eq!(
             registry.count(),
-            98,
-            "Registry should load 98 templates total"
+            100,
+            "Registry should load 100 templates total"
         );
 
         assert!(registry.contains("pyth-price-feed-v2"));
@@ -1020,6 +1020,8 @@ templates:
         assert!(registry.contains("scorch-pair-status"));
         assert!(registry.contains("scorch-vault-balance"));
         assert!(registry.contains("scorch-oracle-price"));
+        assert!(registry.contains("scorch-asset-size-impact"));
+        assert!(registry.contains("scorch-pair-size-impact"));
         assert!(
             !registry.contains("scorch-oracle-publication"),
             "keep-alive templates are not offered"
@@ -1606,9 +1608,9 @@ templates: []
 
         assert_eq!(
             registry.by_protocol("Scorch").len(),
-            7,
-            "Should have 7 Scorch templates (asset spread, price band, asset status, pair spread, \
-             pair status, vault, oracle price)"
+            9,
+            "Should have 9 Scorch templates (asset spread, price band, asset status, pair spread, \
+             pair status, vault, oracle price, asset and pair size impact)"
         );
 
         let phoenix_templates = registry.by_protocol("Phoenix Eternal");
@@ -2522,7 +2524,7 @@ templates: []
         }
     }
 
-    const SCORCH_TEMPLATES: [&str; 7] = [
+    const SCORCH_TEMPLATES: [&str; 9] = [
         "scorch-asset-spread",
         "scorch-price-band",
         "scorch-asset-status",
@@ -2530,6 +2532,8 @@ templates: []
         "scorch-pair-status",
         "scorch-vault-balance",
         "scorch-oracle-price",
+        "scorch-asset-size-impact",
+        "scorch-pair-size-impact",
     ];
 
     #[test]
@@ -2560,7 +2564,7 @@ templates: []
                 checked += 1;
             }
         }
-        assert_eq!(checked, 12, "every shipped Scorch property must be checked");
+        assert_eq!(checked, 18, "every shipped Scorch property must be checked");
     }
 
     #[test]
@@ -2647,6 +2651,43 @@ templates: []
         );
         let stored = u64::from_le_bytes(written[row..row + 8].try_into().unwrap());
         assert_eq!(stored.rotate_right(17) ^ 0xf661_df23_3baf_d080, 14_000_000);
+    }
+
+    /// Each size-impact example writes record 2's three fields and nothing else; record 24 is past
+    /// the ladder.
+    #[test]
+    fn scorch_size_impact_examples_write_one_record() {
+        let registry = TemplateRegistry::new();
+        for (id, ladder, size) in [
+            ("scorch-asset-size-impact", 88, 624),
+            ("scorch-pair-size-impact", 154, 658),
+        ] {
+            let template = registry.get(id).expect("size-impact template");
+            let guidance = template.llm_context.as_deref().unwrap_or_default();
+            let example = guidance.split("EXAMPLE").nth(1).expect("an example");
+            let values: HashMap<String, serde_json::Value> = example
+                .lines()
+                .filter_map(|line| line.trim().split_once(": "))
+                .map(|(key, value)| (key.to_string(), serde_json::json!(value.trim_matches('"'))))
+                .collect();
+            assert_eq!(values.len(), 3, "{id}: {example}");
+            let written = template
+                .materialize_raw_layout(&vec![0u8; size], &values, 0)
+                .expect("example write");
+            let record = ladder + 2 * 21;
+            let field = |at: usize, width: usize| {
+                let bytes = &written[record + at..record + at + width];
+                bytes.iter().rev().fold(0u64, |n, b| n << 8 | *b as u64)
+            };
+            assert_eq!(field(1, 4), 10_000, "{id}: ladder.2.spread");
+            assert_eq!(field(5, 8), 200_000_000_000_000, "{id}: ladder.2.remaining");
+            assert!((0..size).all(|i| written[i] == 0 || (record + 1..record + 21).contains(&i)));
+            let past = HashMap::from([("ladder.24.spread".to_string(), serde_json::json!(1))]);
+            assert!(
+                template.materialize_raw_layout(&written, &past, 0).is_err(),
+                "{id}"
+            );
+        }
     }
 
     #[test]

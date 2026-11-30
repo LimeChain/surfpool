@@ -27,8 +27,8 @@ Protocols that are natively supported by Surfpool will have their IDLs included 
    swap-pressure and vault-inventory templates; its oracle is kept alive. See
    [protocols/solfi/v2/README.md](./protocols/solfi/v2/README.md)
 - **Scorch v1** - Proprietary market maker run by two programs (no published IDL), with oracle price,
-  asset spread, price band, asset and pair status, pair spread and vault-inventory templates; its
-  oracle's price entries are kept alive. See [protocols/scorch/v1/README.md](./protocols/scorch/v1/README.md)
+  asset and pair spread, asset and pair size-impact, price band, asset and pair status and
+  vault-inventory templates; its oracle's price entries are kept alive. See [protocols/scorch/v1/README.md](./protocols/scorch/v1/README.md)
 
 For custom protocols, an IDL can be registered at runtime using the [`surfnet_registerIdl`](https://docs.surfpool.run/rpc/cheatcodes#surfnet-registeridl) RPC cheatcode.
 
