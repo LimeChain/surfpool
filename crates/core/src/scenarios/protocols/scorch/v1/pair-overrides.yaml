@@ -1,0 +1,96 @@
+protocol: Scorch
+version: v1
+account_type: PairConfig
+
+raw_layout: true
+
+tags:
+  - pmm
+  - prop-amm
+  - swap
+
+keep_alive:
+  - template: scorch-oracle-publication
+    address: { type: pubkey, value: 'HLixVmXdBqzP1sXT9au4BHcvUjDgx5ev16cEJdd9tUSM' }
+    values: { slot: $slot, publication_time_ms: $unix_ms }
+
+llm_context: |
+  FINDING THE ACCOUNT: a Scorch pair is a 658-byte account owned by program
+  ojh19ojaKduoJZuaJADhcVGp4xt1TcdAvZmpVsCorch, with its first token's mint at bytes 16..48 and the
+  second's at 82..114.
+  1. Resolve both token symbols with get_token_address, both calls at once.
+  2. Call Solana JSON-RPC getProgramAccounts with two positional params: the program id string
+     "ojh19ojaKduoJZuaJADhcVGp4xt1TcdAvZmpVsCorch", then
+     {"encoding":"base64","dataSlice":{"offset":2,"length":4},"filters":[{"dataSize":658},
+     {"memcmp":{"offset":16,"bytes":"<mint A>"}},{"memcmp":{"offset":82,"bytes":"<mint B>"}}]}.
+     With no result, swap the two mints and call again; the mint found at offset 16 is the pair's
+     first token. No result either way means Scorch has no such pair.
+  3. The result's pubkey is the pair. Data "/////w==" means the pair takes its fee from its two
+     asset accounts; any other value is its own fee. For a pair address the user gives, read the
+     same bytes with getAccountInfo, encoding "base64" and dataSlice {"offset":2,"length":4}.
+  4. Put the pair in the override's account as {"pubkey":"<pair>"} and set fetchBeforeUse: true to
+     pull it from upstream first; false only for a later override that builds on state an earlier
+     override in the same scenario prepared. The pair address is never an override value.
+
+templates:
+  - id: scorch-pair-spread
+    name: Override Pair Spread
+    description: Change a Scorch pair's own fee, and the first-tier spreads of a pair that has its own ladder
+    idl_account_name: PairConfig
+    address:
+      type: pubkey
+    properties:
+      - path: fee
+        offset: 2
+        encoding: u32
+        label: Fee
+        description: >-
+          Millionths of the output charged on every swap of the pair, instead of its two tokens'
+          fees; 100 is 1 bp. 4294967295 hands the fee back to the tokens' asset accounts.
+      - path: sale_spread
+        offset: 155
+        encoding: u32
+        label: Sale spread
+        description: Millionths taken off a small trade that sells the pair's first token (mint at bytes 16..48); 100 is 1 bp.
+      - path: purchase_spread
+        offset: 176
+        encoding: u32
+        label: Purchase spread
+        description: Millionths taken off a small trade that buys the pair's first token; 100 is 1 bp.
+    llm_context: |
+      fee works on every pair: any value other than 4294967295 replaces the two tokens' fees.
+
+      PRECONDITION FOR THE SPREADS - ONLY ON PAIRS WITH THEIR OWN SPREADS. Read the pair's byte 154
+      with getAccountInfo, encoding "base64" and dataSlice {"offset":154,"length":1}. "AQ==" means the
+      pair has its own spreads. "AA==" means it takes its spreads from its two asset accounts: there
+      sale_spread and purchase_spread change nothing, so use scorch-asset-spread on the tokens'
+      asset accounts instead.
+
+      A swap that sells the first token pays fee and sale_spread; one that buys it pays fee and
+      purchase_spread:
+        output = fair_output * (1 - fee / 10^6) / (1 + spread / 10^6)
+      UNIT: millionths, so 100 is 1 bp and 10000 is 1%.
+
+      The spreads are the pair's first size tier, which prices small trades (tens of USD on live
+      pairs). Larger trades also price from the pair's later tiers, which this template leaves as
+      stored.
+
+      EXAMPLE - make buying SOL on SOL/USDC 50 bps worse, when SOL is the first token:
+        purchase_spread: 5000
+
+  - id: scorch-pair-status
+    name: Override Pair Status
+    description: Halt or resume trading on one Scorch pair
+    idl_account_name: PairConfig
+    address:
+      type: pubkey
+    properties:
+      - path: status
+        offset: 1
+        encoding: u8
+        label: Status
+        description: 1 trades; 0 halts every swap of this pair with custom error 5459.
+    llm_context: |
+      Scorch trades the pair while bit 0 of status is set. status 0 makes every swap of this pair
+      fail with custom error 5459 (0x1553); other pairs of the same tokens keep trading. status 1
+      resumes it. Use scorch-asset-status to halt a token on every pair.

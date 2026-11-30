@@ -1,0 +1,64 @@
+protocol: Scorch
+version: v1
+account_type: TokenAccount
+
+raw_layout: true
+
+tags:
+  - pmm
+  - vault
+  - inventory
+
+keep_alive:
+  - template: scorch-oracle-publication
+    address: { type: pubkey, value: 'HLixVmXdBqzP1sXT9au4BHcvUjDgx5ev16cEJdd9tUSM' }
+    values: { slot: $slot, publication_time_ms: $unix_ms }
+
+templates:
+  - id: scorch-vault-balance
+    name: Override Vault Balance
+    description: Change one token's Scorch inventory or make swaps that pay it out unfillable
+    idl_account_name: TokenAccount
+    address:
+      type: pubkey
+    properties:
+      - path: amount
+        offset: 64
+        encoding: u64
+        label: Vault token balance
+        description: Raw token amount in the mint's smallest unit.
+    llm_context: |
+      FINDING THE ACCOUNT: Scorch keeps one vault per token, shared by every Scorch pair of that
+      token. The vault address is stored at bytes 48..80 of the token's asset account, a 624-byte
+      account owned by program ojh19ojaKduoJZuaJADhcVGp4xt1TcdAvZmpVsCorch with the mint at bytes
+      16..48.
+      1. Resolve the token symbol with get_token_address.
+      2. Call Solana JSON-RPC getProgramAccounts with two positional params: the program id string
+         "ojh19ojaKduoJZuaJADhcVGp4xt1TcdAvZmpVsCorch", then
+         {"encoding":"base58","dataSlice":{"offset":48,"length":32},"filters":[{"dataSize":624},
+         {"memcmp":{"offset":16,"bytes":"<mint>"}}]}. The returned data is the vault address. No
+         result means Scorch does not list that token.
+      3. Check it with getAccountInfo, encoding "jsonParsed": it is a token account of that mint
+         owned by EHcege7dok1iYs7SxL2XzDPvhg6XzMVcx2V5SkMUurJP, Scorch's vault authority.
+      4. Put the vault in the override's account as {"pubkey":"<vault>"} and set fetchBeforeUse:
+         true to pull it from upstream first; false only for a later override that builds on state
+         an earlier override in the same scenario prepared. The vault address is never an override
+         value.
+
+      ONE VAULT, EVERY PAIR: lowering a token's vault limits what every Scorch pair can pay out in
+      that token. Say so in your answer.
+
+      Scorch refuses, with custom error 5889 (0x1701), a swap whose output before its fee is larger
+      than the vault of the token being bought: a vault holding exactly the output is refused. The
+      vault of the token being sold only receives, so lowering it changes nothing for that swap.
+      The balance does not move the price: a thin vault that can still pay fills at the same rate.
+
+      UNIT: the mint's smallest unit. 25 USDC is 25000000; 0.5 SOL is 500000000. get_token_address
+      returns each mint's decimals.
+
+      Apply this override once before the swap being tested. Do not schedule repeated vault resets
+      across swaps: that can manufacture or erase inventory by undoing transaction-owned balance
+      changes.
+
+      LOWER FOR STRESS TESTS. Raising a wrapped-SOL vault amount without matching lamports can create
+      an impossible token account, so lowering is the safe default.

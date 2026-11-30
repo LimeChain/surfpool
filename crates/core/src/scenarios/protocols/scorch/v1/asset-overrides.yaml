@@ -1,0 +1,139 @@
+protocol: Scorch
+# Scorch ships no program semver; these offsets describe its 624-byte asset accounts.
+version: v1
+account_type: AssetConfig
+
+raw_layout: true
+
+tags:
+  - pmm
+  - prop-amm
+  - swap
+
+keep_alive:
+  - template: scorch-oracle-publication
+    address: { type: pubkey, value: 'HLixVmXdBqzP1sXT9au4BHcvUjDgx5ev16cEJdd9tUSM' }
+    values: { slot: $slot, publication_time_ms: $unix_ms }
+
+llm_context: |
+  FINDING THE ACCOUNT: Scorch keeps one asset account per token: a 624-byte account owned by
+  program ojh19ojaKduoJZuaJADhcVGp4xt1TcdAvZmpVsCorch, with the token's mint at bytes 16..48.
+  1. Resolve the token symbol with get_token_address.
+  2. Call Solana JSON-RPC getProgramAccounts with two positional params: the program id string
+     "ojh19ojaKduoJZuaJADhcVGp4xt1TcdAvZmpVsCorch", then
+     {"encoding":"base64","dataSlice":{"offset":0,"length":0},"filters":[{"dataSize":624},
+     {"memcmp":{"offset":16,"bytes":"<mint>"}}]}. The result's pubkey is the asset account. No
+     result means Scorch does not list that token; copy the mint again exactly and retry once.
+  3. Put the asset account in the override's account as {"pubkey":"<asset>"} and set
+     fetchBeforeUse: true to pull it from upstream first; false only for a later override that
+     builds on state an earlier override in the same scenario prepared. The asset address is never
+     an override value.
+
+  ONE TOKEN, EVERY PAIR: every Scorch pair of the token reads this account, so a change here moves
+  all of them, SOL/USDC and SOL/USDT alike. Say so in your answer.
+
+  WHICH PAIRS PRICE FROM HERE: a pair can override the fee and the spreads of its two tokens. Find
+  the pair with getProgramAccounts on the same program and
+  {"encoding":"base64","dataSlice":{"offset":2,"length":4},"filters":[{"dataSize":658},
+  {"memcmp":{"offset":16,"bytes":"<mint A>"}},{"memcmp":{"offset":82,"bytes":"<mint B>"}}]}; with no
+  result, swap the two mints. Data "/////w==" means the pair takes its fee from the asset accounts;
+  any other value is the pair's own fee. Then read the pair's byte 154 with getAccountInfo, encoding
+  "base64" and dataSlice {"offset":154,"length":1}: "AA==" means the pair takes its spreads from the
+  asset accounts; "AQ==" means it has its own spreads, which scorch-pair-spread changes.
+
+templates:
+  - id: scorch-asset-spread
+    name: Override Asset Spread
+    description: Change the fee and the first-tier spreads one token pays on every Scorch pair that prices from its assets
+    idl_account_name: AssetConfig
+    address:
+      type: pubkey
+    properties:
+      - path: fee
+        offset: 2
+        encoding: u32
+        label: Fee
+        description: Millionths of the output charged whenever this token is sold or bought; 100 is 1 bp. 4294967295 means no fee.
+      - path: sale_spread
+        offset: 89
+        encoding: u32
+        label: Sale spread
+        description: Millionths taken off a small trade that sells this token to Scorch; 100 is 1 bp.
+      - path: purchase_spread
+        offset: 110
+        encoding: u32
+        label: Purchase spread
+        description: Millionths taken off a small trade that buys this token from Scorch; 100 is 1 bp.
+    llm_context: |
+      A swap from token X to token Y pays X's fee plus Y's fee when the pair's bytes 2..6 are
+      "/////w==", and X's sale_spread and Y's purchase_spread when the pair's byte 154 is "AA==",
+      all in millionths:
+        output = fair_output * (1 - (fee_X + fee_Y) / 10^6) / (1 + sale_spread_X / 10^6)
+                 / (1 + purchase_spread_Y / 10^6)
+      UNIT: millionths, so 100 is 1 bp and 10000 is 1%.
+
+      The spreads are the token's first size tier, which prices small trades (up to a few hundred
+      USD on live tokens). Larger trades also price from the token's later tiers, which this
+      template leaves as stored. A token whose asset bytes 88 and 109 are 0 has no tiers, and its
+      spreads change nothing.
+
+      EXAMPLE - make selling SOL 1% worse on every SOL pair that prices from its assets, on SOL's
+      asset account:
+        sale_spread: 10000
+      Leave fee and purchase_spread out to keep them as stored.
+
+  - id: scorch-price-band
+    name: Override Price Band
+    description: Move the reference price and band that Scorch checks every fill of a token against
+    idl_account_name: AssetConfig
+    address:
+      type: pubkey
+    properties:
+      - path: reference_price
+        offset: 595
+        encoding: u128
+        label: Reference price
+        description: >-
+          The token's reference price in USD times 2^80, as a decimal string; $1 is
+          "1208925819614629174706176".
+      - path: band
+        offset: 611
+        encoding: u32
+        label: Band
+        description: Allowed drift from the reference in millionths, from 1 to 999999; 300000 is 30%.
+    llm_context: |
+      Scorch prices from its oracle, then checks each fill against the two tokens' reference prices.
+      On a pair whose first token is A (mint at pair bytes 16..48) and second is B, let R be
+      reference_price of A divided by reference_price of B. Scorch refuses, with custom error 5465
+      (0x1559), a sale of A that fills above R * (1 + band / 10^6) B per A, and a purchase of A
+      that fills below R * (1 - band / 10^6). The tighter of the two tokens' bands applies, and the
+      check uses the fill after fees and spreads.
+
+      CONVERSION:
+        reference_price = floor(usd_price * 2^80)
+      Pass it as a decimal STRING; it exceeds what a JSON number holds exactly. $1 is
+      "1208925819614629174706176" and $150 is "181338872942194376205926400". Ask for the USD price
+      if the user did not give one: the oracle price itself cannot be read from this account.
+
+      STOP SALES OF A TOKEN: set its reference_price to half its market price, keeping the stored
+      30% band. Every sale of the token on every pair is refused with 5465 and purchases still
+      fill. Raising the reference to twice the market price refuses its purchases instead.
+
+      band outside 1..999999 makes every swap of the token fail with InvalidAccountData.
+
+  - id: scorch-asset-status
+    name: Override Asset Status
+    description: Halt or resume trading of one token on every Scorch pair
+    idl_account_name: AssetConfig
+    address:
+      type: pubkey
+    properties:
+      - path: status
+        offset: 1
+        encoding: u8
+        label: Status
+        description: 1 trades; 0 halts every Scorch swap of this token with custom error 5459.
+    llm_context: |
+      Scorch trades the token while bit 0 of status is set. status 0 makes every swap that sells or
+      buys this token fail with custom error 5459 (0x1553), on every Scorch pair of the token;
+      status 1 resumes it. Use scorch-pair-status to halt one pair only.
