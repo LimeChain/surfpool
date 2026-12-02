@@ -9,6 +9,7 @@
 //! A protocol's module is declared here and nowhere else; the filter above then covers it.
 
 pub mod bisonfi;
+pub mod chainlink;
 pub mod goonfi;
 pub mod humidifi;
 pub mod kamino;
