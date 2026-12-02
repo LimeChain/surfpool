@@ -145,10 +145,10 @@ price, and swaps succeed with wrong amounts: a +2% move on the SOL/USDC pool lef
 deep. Going up, a tick `t` is crossed when `old < t <= new` and its `liquidity_net` is added; going
 down, when `new < t <= old` and it is subtracted.
 
-**The destination tick array must exist.** A swap resumes from the array covering the new tick,
-PDA `["tick_array", pool, start_index as i32 big-endian]` with 60 ticks of `tick_spacing` each.
-Studio refuses a move onto a missing array and names the largest (or smallest) factor that stays on
-the pool's current one.
+**The destination tick array may be missing.** A tick array is the PDA
+`["tick_array", pool, start_index as i32 big-endian]` with 60 ticks of `tick_spacing` each. When the
+array of the new tick does not exist, a swap starts from the next initialized array in its
+direction, so pass that one first.
 
 ## CLMM: Freeze swaps
 
@@ -224,7 +224,7 @@ Every pool created on that tier shares the account, so the change reaches all of
 | AMM v4 | A fee change did not move the swap price | You changed `trade_fee_*`. Swaps use `swap_fee_*` |
 | AMM v4, CPMM | An override on the pool did not move the price | The price lives in the vaults. Use `spl-token-account-balance` |
 | CLMM | The swap succeeds but the amounts look wrong after a price change | `liquidity` was not moved with the price. Use the Studio price shock |
-| CLMM | The swap fails right after a price change | The new tick has no tick array, or `sqrt_price_x64` and `tick_current` disagree |
+| CLMM | The swap fails right after a price change | `sqrt_price_x64` and `tick_current` disagree, or the swap passes tick arrays from before the change (`InvalidFirstTickArrayAccount`) |
 | CLMM | `raydium-clmm-custom` changed nothing | The mints are in the wrong order, so the derived address is empty |
 | CLMM | The swap fails on the token transfer | The paying vault holds less than the output. Fund it with `spl-token-account-balance` |
 | CPMM | `NotApproved` (6000) on a swap | `status` has bit 2 set, or the cluster clock is before `open_time` |
