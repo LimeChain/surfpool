@@ -65,6 +65,14 @@ pub const KAMINO_LIQUIDITY_IDL_CONTENT: &str =
 pub const KAMINO_LIQUIDITY_OVERRIDES_CONTENT: &str =
     include_str!("./protocols/kamino/liquidity/v1/overrides.yaml");
 
+pub const GOONFI_ORACLE_OVERRIDES_CONTENT: &str =
+    include_str!("./protocols/goonfi/v2/oracle-overrides.yaml");
+pub const GOONFI_MARKET_OVERRIDES_CONTENT: &str =
+    include_str!("./protocols/goonfi/v2/market-overrides.yaml");
+pub const GOONFI_VAULT_OVERRIDES_CONTENT: &str =
+    include_str!("./protocols/goonfi/v2/vault-overrides.yaml");
+pub const GOONFI_KEEP_ALIVE_CONTENT: &str = include_str!("./protocols/goonfi/v2/keep-alive.yaml");
+
 pub const HUMIDIFI_MARKET_OVERRIDES_CONTENT: &str =
     include_str!("./protocols/humidifi/v8/market-overrides.yaml");
 pub const HUMIDIFI_VAULT_OVERRIDES_CONTENT: &str =
@@ -72,11 +80,9 @@ pub const HUMIDIFI_VAULT_OVERRIDES_CONTENT: &str =
 pub const HUMIDIFI_KEEP_ALIVE_CONTENT: &str =
     include_str!("./protocols/humidifi/v8/keep-alive.yaml");
 
-pub const DRIFT_V2_IDL_CONTENT: &str = include_str!("./protocols/drift/v2/idl.json");
-pub const DRIFT_V2_OVERRIDES_CONTENT: &str = include_str!("./protocols/drift/v2/overrides.yaml");
-
-pub const WHIRLPOOL_IDL_CONTENT: &str = include_str!("./protocols/whirlpool/idl.json");
-pub const WHIRLPOOL_OVERRIDES_CONTENT: &str = include_str!("./protocols/whirlpool/overrides.yaml");
+pub const WHIRLPOOL_IDL_CONTENT: &str = include_str!("./protocols/whirlpool/v1/idl.json");
+pub const WHIRLPOOL_OVERRIDES_CONTENT: &str =
+    include_str!("./protocols/whirlpool/v1/overrides.yaml");
 
 pub const SPL_TOKEN_IDL_CONTENT: &str = include_str!("./protocols/spl-token/idl.json");
 pub const SPL_TOKEN_OVERRIDES_CONTENT: &str = include_str!("./protocols/spl-token/overrides.yaml");
@@ -152,10 +158,10 @@ impl TemplateRegistry {
         default.load_raydium_overrides();
         default.load_meteora_overrides();
         default.load_kamino_overrides();
+        default.load_goonfi_overrides();
         default.load_humidifi_overrides();
         default.load_solfi_overrides();
         default.load_bisonfi_overrides();
-        default.load_drift_overrides();
         default.load_whirlpool_overrides();
         default.load_spl_token_overrides();
         default.load_pump_overrides();
@@ -343,14 +349,17 @@ impl TemplateRegistry {
         );
     }
 
+    pub fn load_goonfi_overrides(&mut self) {
+        self.load_raw_layout_overrides(GOONFI_ORACLE_OVERRIDES_CONTENT, "goonfi-oracle");
+        self.load_raw_layout_overrides(GOONFI_MARKET_OVERRIDES_CONTENT, "goonfi-market");
+        self.load_raw_layout_overrides(GOONFI_VAULT_OVERRIDES_CONTENT, "goonfi-vault");
+        self.load_keep_alive(None, GOONFI_KEEP_ALIVE_CONTENT, "goonfi");
+    }
+
     pub fn load_humidifi_overrides(&mut self) {
         self.load_raw_layout_overrides(HUMIDIFI_MARKET_OVERRIDES_CONTENT, "humidifi-market");
         self.load_raw_layout_overrides(HUMIDIFI_VAULT_OVERRIDES_CONTENT, "humidifi-vault");
         self.load_keep_alive(None, HUMIDIFI_KEEP_ALIVE_CONTENT, "humidifi");
-    }
-
-    pub fn load_drift_overrides(&mut self) {
-        self.load_protocol_overrides(DRIFT_V2_IDL_CONTENT, DRIFT_V2_OVERRIDES_CONTENT, "drift");
     }
 
     pub fn load_whirlpool_overrides(&mut self) {
@@ -529,6 +538,7 @@ mod tests {
     use surfpool_types::{AccountAddress, PdaSeed};
 
     use super::*;
+    use crate::surfnet::svm::SurfnetSvm;
 
     #[test]
     fn collection_llm_context_leads_every_template_context() {
@@ -796,6 +806,31 @@ templates:
     }
 
     #[test]
+    fn pump_pool_virtual_quote_reserves_takes_the_pool_by_address() {
+        let registry = TemplateRegistry::new();
+        let template = registry.get("pump-amm-pool-state").expect("template");
+        assert!(!template.raw_layout);
+        assert_eq!(template.address, AccountAddress::Pubkey(String::new()));
+
+        let property = template
+            .properties
+            .iter()
+            .find(|p| p.path == "virtual_quote_reserves")
+            .expect("pump-amm-pool-state writes virtual_quote_reserves");
+        assert_eq!(property.offset, None);
+        assert_eq!(property.encoding, None);
+        assert_eq!(
+            Some(property),
+            registry
+                .get("pump-amm-canonical-pool")
+                .expect("template")
+                .properties
+                .iter()
+                .find(|p| p.path == "virtual_quote_reserves")
+        );
+    }
+
+    #[test]
     fn pump_pool_address_needs_every_seed_to_resolve() {
         let registry = TemplateRegistry::new();
         let template = registry.get("pump-amm-canonical-pool").expect("template");
@@ -807,18 +842,74 @@ templates:
         );
     }
 
+    /// The bundled `Pool` type is 287 bytes with `virtual_quote_reserves` as an i128 at bytes
+    /// 245..261. An IDL write decodes the whole type, so it fails on a shorter pool.
+    #[test]
+    fn pump_virtual_quote_reserves_writes_only_bytes_245_to_261() {
+        const POOL_IDL_LEN: usize = 287;
+        let registry = TemplateRegistry::new();
+        let template = registry.get("pump-amm-canonical-pool").expect("template");
+        let idl = template.idl.as_ref().expect("IDL");
+        let values = HashMap::from([
+            (
+                "virtual_quote_reserves".to_string(),
+                serde_json::json!("-170141183460469231731687303715884105728"),
+            ),
+            (
+                "base_mint".to_string(),
+                serde_json::json!("7LSsEoJGhLeZzGvDofTdNg7M3JttxQqGWNLo6vWMpump"),
+            ),
+        ]);
+        let (account_values, ..) = account_data_values(
+            &OverrideInstance::new(template.id.clone(), 0, template.address.clone())
+                .with_values(values),
+            Some(template),
+        );
+        assert_eq!(
+            account_values.keys().collect::<Vec<_>>(),
+            ["virtual_quote_reserves"]
+        );
+
+        let mut pool: Vec<u8> = (0..300).map(|i| i as u8).collect();
+        for bool_offset in [243, 244, 269, 270] {
+            pool[bool_offset] = 1;
+        }
+        let forged = [
+            &pool[..8],
+            &SurfnetSvm::get_forged_idl_type_data(&pool[8..], idl, "Pool", &account_values)
+                .unwrap(),
+        ]
+        .concat();
+        assert_eq!(forged.len(), pool.len());
+        assert_eq!(forged[..245], pool[..245]);
+        assert_eq!(forged[245..261], i128::MIN.to_le_bytes());
+        assert_eq!(forged[261..], pool[261..]);
+
+        for len in [211, 243, 244, 245, 260, 261, 270, 271, POOL_IDL_LEN - 1] {
+            let error =
+                SurfnetSvm::get_forged_idl_type_data(&pool[8..len], idl, "Pool", &account_values)
+                    .unwrap_err();
+            assert!(
+                error.to_string().contains("Failed to deserialize"),
+                "{len}: {error}"
+            );
+        }
+        SurfnetSvm::get_forged_idl_type_data(&pool[8..POOL_IDL_LEN], idl, "Pool", &account_values)
+            .expect("a pool as long as its IDL type");
+    }
+
     #[test]
     fn test_registry_loads_all_protocols() {
         let registry = TemplateRegistry::new();
 
-        // Pyth (1) + Chainlink (1) + Jupiter (1) + Raydium CLMM (1) + Raydium AMM v4 (4) + Drift (4)
+        // Pyth (1) + Chainlink (1) + Jupiter (1) + Raydium CLMM (1) + Raydium AMM v4 (4)
         // + Meteora (2) + Kamino (Lend 17, Scope 3, Farms 5, Swap 2, Vault 5, Liquidity 4 = 36)
-        // + Whirlpool (6) + SPL Token (2) + Pump (2) + PumpSwap (3) + HumidiFi (3) + SolFi (4)
-        // + BisonFi (3) + Phoenix Eternal (19) = 92
+        // + Whirlpool (2) + SPL Token (2) + Pump (2) + PumpSwap (3) + GoonFi (4) + HumidiFi (3)
+        // + SolFi (4) + BisonFi (3) + Phoenix Eternal (19) = 88
         assert_eq!(
             registry.count(),
-            92,
-            "Registry should load 92 templates total"
+            88,
+            "Registry should load 88 templates total"
         );
 
         assert!(registry.contains("pyth-price-feed-v2"));
@@ -870,17 +961,8 @@ templates:
         assert!(registry.contains("kamino-liquidity-strategy-rewards"));
         assert!(registry.contains("kamino-liquidity-strategy-guards"));
 
-        assert!(registry.contains("drift-perp-market"));
-        assert!(registry.contains("drift-spot-market"));
-        assert!(registry.contains("drift-user-state"));
-        assert!(registry.contains("drift-global-state"));
-
-        assert!(registry.contains("whirlpool-sol-usdc"));
-        assert!(registry.contains("whirlpool-sol-usdt"));
-        assert!(registry.contains("whirlpool-msol-sol"));
-        assert!(registry.contains("whirlpool-orca-usdc"));
-        assert!(registry.contains("whirlpool-popcat-sol"));
-        assert!(registry.contains("whirlpool-custom"));
+        assert!(registry.contains("whirlpool-pool-state"));
+        assert!(registry.contains("whirlpools-config"));
 
         assert!(registry.contains("spl-token-account-balance"));
         assert!(registry.contains("spl-token-mint-supply"));
@@ -891,6 +973,15 @@ templates:
         assert!(registry.contains("pump-amm-pool-state"));
         assert!(registry.contains("pump-amm-canonical-pool"));
         assert!(registry.contains("pump-amm-global-config"));
+        assert!(registry.contains("goonfi-price"));
+        assert!(
+            !registry.contains("goonfi-freshness"),
+            "the quote stays current by keep-alive"
+        );
+        assert!(registry.contains("goonfi-reference-band"));
+        assert!(registry.contains("goonfi-size-impact"));
+        assert!(registry.contains("goonfi-vault-balance"));
+
         assert!(registry.contains("humidifi-price"));
         assert!(
             !registry.contains("humidifi-freshness"),
@@ -1407,6 +1498,12 @@ templates: []
             "Should have 5 Raydium templates (1 CLMM + 4 AMM v4)"
         );
 
+        assert_eq!(
+            registry.by_protocol("GoonFi").len(),
+            4,
+            "Should have 4 GoonFi templates (price, band, size impact, vault)"
+        );
+
         let kamino_templates = registry.by_protocol("kamino");
         assert_eq!(
             kamino_templates.len(),
@@ -1475,8 +1572,8 @@ templates: []
         let whirlpool_templates = registry.by_protocol("Whirlpool");
         assert_eq!(
             whirlpool_templates.len(),
-            6,
-            "Should have 6 Whirlpool templates"
+            2,
+            "Should have 2 Whirlpool templates (whirlpool-pool-state, whirlpools-config)"
         );
 
         let pump_templates = registry.by_protocol("Pump");
@@ -1510,8 +1607,8 @@ templates: []
         let oracle_templates = registry.by_tags(&[vec!["oracle".to_string()]].concat());
         assert_eq!(
             oracle_templates.len(),
-            6,
-            "Should find 6 oracle templates (Pyth + Chainlink + 3 Kamino Scope + 1 SolFi)"
+            7,
+            "Should find 7 oracle templates (Pyth + Chainlink + 3 Kamino Scope + 1 GoonFi + 1 SolFi)"
         );
 
         let rewards_templates = registry.by_tags(&[vec!["rewards".to_string()]].concat());
@@ -1593,13 +1690,8 @@ templates: []
         assert!(ids.contains(&"kamino-lending-market-risk".to_string()));
         assert!(ids.contains(&"kamino-scope-price".to_string()));
         assert!(ids.contains(&"kamino-farms-user-rewards".to_string()));
-        assert!(ids.contains(&"drift-perp-market".to_string()));
-        assert!(ids.contains(&"whirlpool-sol-usdc".to_string()));
-        assert!(ids.contains(&"whirlpool-sol-usdt".to_string()));
-        assert!(ids.contains(&"whirlpool-msol-sol".to_string()));
-        assert!(ids.contains(&"whirlpool-orca-usdc".to_string()));
-        assert!(ids.contains(&"whirlpool-popcat-sol".to_string()));
-        assert!(ids.contains(&"whirlpool-custom".to_string()));
+        assert!(ids.contains(&"whirlpool-pool-state".to_string()));
+        assert!(ids.contains(&"whirlpools-config".to_string()));
     }
 
     #[test]
@@ -2304,6 +2396,84 @@ templates: []
     }
 
     #[test]
+    fn test_every_goonfi_property_has_guidance() {
+        let registry = TemplateRegistry::new();
+        let mut checked = 0;
+        for id in [
+            "goonfi-price",
+            "goonfi-reference-band",
+            "goonfi-size-impact",
+            "goonfi-vault-balance",
+        ] {
+            let template = registry
+                .get(id)
+                .unwrap_or_else(|| panic!("missing GoonFi template {id}"));
+            assert!(template.raw_layout, "{id} must use a raw layout");
+            assert!(
+                template
+                    .llm_context
+                    .as_deref()
+                    .is_some_and(|context| context.lines().count() >= 6
+                        && context.contains("fetchBeforeUse")),
+                "{id} needs substantive LLM guidance"
+            );
+            for property in &template.properties {
+                assert!(
+                    property
+                        .description
+                        .as_deref()
+                        .is_some_and(|description| !description.trim().is_empty()),
+                    "{id}:{} needs a property description",
+                    property.path
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 28, "every shipped GoonFi property must be checked");
+    }
+
+    #[test]
+    fn goonfi_templates_require_caller_selected_accounts() {
+        let registry = TemplateRegistry::new();
+        for template_id in [
+            "goonfi-price",
+            "goonfi-reference-band",
+            "goonfi-size-impact",
+            "goonfi-vault-balance",
+        ] {
+            let template = registry.get(template_id).expect("GoonFi template");
+            assert_eq!(
+                template.address,
+                AccountAddress::Pubkey(String::new()),
+                "{template_id} must require an explicit target account"
+            );
+            assert!(
+                template.constants.is_empty(),
+                "{template_id} must not embed a backend account catalog"
+            );
+            assert!(
+                template.llm_context.as_deref().is_some_and(
+                    |context| context.contains("goonuddtQRrWqqn5nFyczVKaie28f3kDkHWkHtURSLE")
+                ),
+                "{template_id} must say how to find its account on the program"
+            );
+            let [import] = template.keep_alive.as_slice() else {
+                panic!("{template_id} must keep its market's oracle alive");
+            };
+            assert_eq!(import.template, "goonfi-quote-publication");
+            let expected = if template_id == "goonfi-price" {
+                surfpool_types::KeepAliveAddress::Override
+            } else {
+                surfpool_types::KeepAliveAddress::Input("oracle".to_string())
+            };
+            assert_eq!(
+                import.address, expected,
+                "{template_id} keeps alive the oracle it writes or the one it is given"
+            );
+        }
+    }
+
+    #[test]
     fn test_every_humidifi_property_has_guidance() {
         let registry = TemplateRegistry::new();
         let mut checked = 0;
@@ -2454,5 +2624,41 @@ templates: []
                 "{template_id} keeps alive the oracle it writes or the one it is given"
             );
         }
+    }
+
+    #[test]
+    fn every_whirlpool_property_has_a_label_and_description() {
+        let registry = TemplateRegistry::new();
+        let mut missing = Vec::new();
+
+        for template in registry.by_protocol("Whirlpool") {
+            for property in &template.properties {
+                if property.label.is_none() {
+                    missing.push(format!("{}:{} missing label", template.id, property.path));
+                }
+                match property.description.as_deref() {
+                    Some(text) if !text.trim().is_empty() => {}
+                    _ => missing.push(format!(
+                        "{}:{} missing description",
+                        template.id, property.path
+                    )),
+                }
+            }
+        }
+
+        assert!(missing.is_empty(), "{}", missing.join("\n  "));
+    }
+
+    #[test]
+    fn whirlpools_config_address_is_the_singleton() {
+        let registry = TemplateRegistry::new();
+        let template = registry
+            .get("whirlpools-config")
+            .expect("whirlpools-config template should exist");
+        assert_eq!(template.account_type, "WhirlpoolsConfig");
+        assert_eq!(
+            template.address,
+            AccountAddress::Pubkey("2LecshUwdy9xi7meFgHtFJQNSKk4KdTrcpvaB56dP2NQ".to_string())
+        );
     }
 }
