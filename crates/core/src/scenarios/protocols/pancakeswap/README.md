@@ -58,9 +58,10 @@ price, and swaps succeed with wrong amounts: a +10% move on the SOL/USDC pool le
 too deep. Going up, a tick `t` is crossed when `old < t <= new` and its `liquidity_net` is added;
 going down, when `new < t <= old` and it is subtracted.
 
-**The destination tick array must exist.** A swap resumes from the array covering the new tick,
-PDA `["tick_array", pool, start_index as i32 big-endian]` with 60 ticks of `tick_spacing` each.
-Studio refuses a move onto a missing array.
+**The destination tick array may be missing.** A tick array is the PDA
+`["tick_array", pool, start_index as i32 big-endian]` with 60 ticks of `tick_spacing` each. When the
+array of the new tick does not exist, a swap starts from the next initialized array in its
+direction, so pass that one first.
 
 ## Freeze swaps
 
@@ -88,7 +89,7 @@ Every pool on that tier shares the account, so the change reaches all of them.
 | Symptom | Fix |
 |---|---|
 | The swap succeeds but the amounts look wrong after a price change | `liquidity` was not moved with the price. Use the Studio price shock |
-| The swap fails right after a price change | The new tick has no tick array, or `sqrt_price_x64` and `tick_current` disagree |
+| The swap fails right after a price change | `sqrt_price_x64` and `tick_current` disagree, or the swap passes tick arrays from before the change (`InvalidFirstTickArrayAccount`) |
 | The swap fails on the token transfer | The paying vault holds less than the output. Fund it with `spl-token-account-balance` |
 
 # IDL
