@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795686414819,
+  "lastUpdate": 1796198433801,
   "repoUrl": "https://github.com/LimeChain/surfpool",
   "entries": {
     "surfpool throughput": [
@@ -239,6 +239,66 @@ window.BENCHMARK_DATA = {
             "name": "send_tx_no_profiling/tps_confirmed",
             "value": 1965.774004389058,
             "range": "1964.6..1991.3",
+            "unit": "tx/s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "102983346+92Infinitus92@users.noreply.github.com",
+            "name": "Georgi Petroff",
+            "username": "92Infinitus92"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2dac6b535ddbe5bf22427b23ad7be3418ec9e968",
+          "message": "feat(scenarios): rework Orca Whirlpool support - state templates by pool address (#982)",
+          "timestamp": "2026-12-01T10:17:22-05:00",
+          "tree_id": "1ffd7d1f9c9841ff00331bc2f716d2f4cb783ba4",
+          "url": "https://github.com/LimeChain/surfpool/commit/2dac6b535ddbe5bf22427b23ad7be3418ec9e968"
+        },
+        "date": 1796198433082,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "gpa/rps",
+            "value": 151.4,
+            "range": "147.9..151.7",
+            "unit": "req/s"
+          },
+          {
+            "name": "reads/rps",
+            "value": 11620.4,
+            "range": "11505.0..11743.2",
+            "unit": "req/s"
+          },
+          {
+            "name": "send_tx_default/send_rate",
+            "value": 1999.1,
+            "range": "1953.1..2030.8",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_default/tps_confirmed",
+            "value": 1954.4982032419543,
+            "range": "1907.7..1977.3",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_no_profiling/send_rate",
+            "value": 2063.3,
+            "range": "2050.7..2079.1",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_no_profiling/tps_confirmed",
+            "value": 2020.262402169356,
+            "range": "2002.3..2032.1",
             "unit": "tx/s"
           }
         ]
