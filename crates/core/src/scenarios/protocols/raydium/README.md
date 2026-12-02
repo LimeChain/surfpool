@@ -267,8 +267,8 @@ behind it, and a swap that pays out more SOL than the vault held before fails in
 
 `clmm/v1/idl.json` is the IDL Raydium publishes on chain in its Program Metadata account
 `4wQuz7ZDMMxihw8qwm6zt7fNzRNdEvHMAT1eyPHNhWri`, unchanged (sha256
-`862adbd60703fac5a5b397de8130778bd127d944c909b883f831f5cbbf911c8f`), as written in slot 459532766.
+`862adbd60703fac5a5b397de8130778bd127d944c909b883f831f5cbbf911c8f`).
 
 `cpmm/v1/idl.json` is the IDL Raydium publishes on chain in its Program Metadata account
 `FHuJXL7cEttfHk4sXdTAXVaRymBdKfVs7ZH6cMgA1ihk`, unchanged (sha256
-`e970d765469559c62089c0cf0bdceb6524c36eb9fd1ae7244d1ef85dd3afcaac`), as written in slot 462074068.
+`e970d765469559c62089c0cf0bdceb6524c36eb9fd1ae7244d1ef85dd3afcaac`).
