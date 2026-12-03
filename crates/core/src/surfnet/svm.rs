@@ -518,6 +518,8 @@ pub struct SurfnetSvm {
     /// Keeping this next to `transactions` lets readers atomically distinguish a genuinely
     /// unknown signature from one that is waiting in the runloop queue.
     pending_transaction_signatures: HashMap<Signature, usize>,
+    /// Sum of the counts in `pending_transaction_signatures`.
+    pending_transaction_count: usize,
     pub jito_bundles: Box<dyn Storage<String, Vec<String>>>,
     pub transactions_queued_for_confirmation: VecDeque<(
         VersionedTransaction,
@@ -786,6 +788,21 @@ impl SurfnetSvm {
             .pending_transaction_signatures
             .entry(signature)
             .or_default() += 1;
+        self.pending_transaction_count += 1;
+    }
+
+    /// Marks `signature` pending and returns `true`, unless `max_pending`
+    /// transactions are already queued or executing.
+    pub(crate) fn try_mark_transaction_pending(
+        &mut self,
+        signature: Signature,
+        max_pending: usize,
+    ) -> bool {
+        if self.pending_transaction_count >= max_pending {
+            return false;
+        }
+        self.mark_transaction_pending(signature);
+        true
     }
 
     pub(crate) fn mark_transaction_complete(&mut self, signature: &Signature) {
@@ -794,6 +811,7 @@ impl SurfnetSvm {
         };
 
         *pending_count -= 1;
+        self.pending_transaction_count -= 1;
         if *pending_count == 0 {
             self.pending_transaction_signatures.remove(signature);
         }
@@ -873,6 +891,7 @@ impl SurfnetSvm {
             transactions: OverlayStorage::wrap(self.transactions.clone_box()),
             // Profiling sandboxes do not consume the live transaction command queue.
             pending_transaction_signatures: HashMap::new(),
+            pending_transaction_count: 0,
             jito_bundles: OverlayStorage::wrap(self.jito_bundles.clone_box()),
             profile_tag_map: OverlayStorage::wrap(self.profile_tag_map.clone_box()),
             simulated_transaction_profiles: OverlayStorage::wrap(
@@ -1349,6 +1368,7 @@ impl SurfnetSvm {
             blocks: blocks_db,
             transactions: transactions_db,
             pending_transaction_signatures: HashMap::new(),
+            pending_transaction_count: 0,
             jito_bundles: jito_bundles_db,
             perf_samples: VecDeque::new(),
             transactions_processed,
@@ -3265,29 +3285,6 @@ impl SurfnetSvm {
         let total_transactions = self.latest_epoch_info.transaction_count.unwrap_or(0);
         self.latest_epoch_info.transaction_count = Some(total_transactions + num_transactions);
 
-        // Emit `slotsUpdatesNotification` events for the lifecycle transition
-        // we just completed:
-        //   * `Frozen`     – the slot that was just closed (`slot`) is now
-        //                    immutable; surface its execution stats.
-        // Surfpool's execution model has no gossip layer, so the
-        // `FirstShredReceived` / `Completed` / `Dead` variants documented by
-        // Solana are intentionally not produced here.
-        // Surfpool executes transactions sequentially in a single entry per
-        // block, unlike real Solana where a block can contain multiple entries
-        // (parallel execution batches). As a result `max_transactions_per_entry`
-        // equals the total transaction count for the slot.
-        const SURFPOOL_ENTRIES_PER_BLOCK: u64 = 1;
-        self.notify_slots_updates_subscribers(SlotUpdate::Frozen {
-            slot,
-            timestamp: slots_update_ts,
-            stats: SlotTransactionStats {
-                num_transaction_entries: SURFPOOL_ENTRIES_PER_BLOCK,
-                num_successful_transactions,
-                num_failed_transactions,
-                max_transactions_per_entry: num_transactions,
-            },
-        });
-
         // Agave writes SlotHistory and RecentBlockhashes as it freezes a block. Yellowstone
         // publishes a block only once it has seen them, along with the slot's Clock and SlotHashes.
         let mut slot_history = self.inner.get_sysvar::<SlotHistory>();
@@ -3317,6 +3314,31 @@ impl SurfnetSvm {
         self.geyser_events_tx
             .send(GeyserEvent::NotifyEntry(entry_info))
             .ok();
+
+        // The slot's last shred follows its last entry: a leader hands Geyser each entry before
+        // it shreds it. Completed carries no parent, as in Agave. Clients that send to the
+        // leader's TPU follow the leader schedule with this status. Agave announces
+        // `FirstShredReceived` only for shreds that arrive from other nodes, never for a slot the
+        // node leads itself, and Surfpool leads every slot. It never abandons one either, so
+        // `Dead` is not produced.
+        self.emit_slot_status(slot, None, GeyserSlotStatus::Completed, slots_update_ts);
+
+        // The slot is now immutable; surface its execution stats to `slotsUpdatesSubscribe`.
+        // Surfpool executes transactions sequentially in a single entry per
+        // block, unlike real Solana where a block can contain multiple entries
+        // (parallel execution batches). As a result `max_transactions_per_entry`
+        // equals the total transaction count for the slot.
+        const SURFPOOL_ENTRIES_PER_BLOCK: u64 = 1;
+        self.notify_slots_updates_subscribers(SlotUpdate::Frozen {
+            slot,
+            timestamp: slots_update_ts,
+            stats: SlotTransactionStats {
+                num_transaction_entries: SURFPOOL_ENTRIES_PER_BLOCK,
+                num_successful_transactions,
+                num_failed_transactions,
+                max_transactions_per_entry: num_transactions,
+            },
+        });
 
         // Notify geyser plugins of block metadata
         let block_metadata = GeyserBlockMetadata {
@@ -4718,6 +4740,7 @@ impl SurfnetSvm {
                 Some(SlotUpdate::OptimisticConfirmation { slot, timestamp })
             }
             GeyserSlotStatus::Rooted => Some(SlotUpdate::Root { slot, timestamp }),
+            GeyserSlotStatus::Completed => Some(SlotUpdate::Completed { slot, timestamp }),
         };
         self.geyser_events_tx
             .send(GeyserEvent::UpdateSlotStatus {
@@ -7928,9 +7951,16 @@ mod tests {
     /// block it lands on is built on the last block, the skipped slots hold none, heights stay
     /// consecutive, and every block is rooted once and in order, the ones before the jump too.
     /// Two travels with no block between skip as one.
-    #[test]
-    fn time_travel_skips_the_slots_it_jumps() {
-        let (mut svm, _events_rx, geyser_rx) = SurfnetSvm::default();
+    #[test_case(false; "tower_bft")]
+    #[test_case(true; "alpenglow")]
+    fn time_travel_skips_the_slots_it_jumps(alpenglow: bool) {
+        let features = if alpenglow {
+            SvmFeatureConfig::new().enable(agave_feature_set::alpenglow::id())
+        } else {
+            SvmFeatureConfig::new().disable(agave_feature_set::alpenglow::id())
+        };
+        let (mut svm, _events_rx, geyser_rx) =
+            TestType::no_db().initialize_svm_with_features(features);
         let finalized_blocks = svm.subscribe_for_block_updates(
             CommitmentLevel::Finalized,
             None,
@@ -7954,6 +7984,12 @@ mod tests {
             [(landing, svm.latest_blockhash()), slot_hashes[1]]
         );
         assert_eq!(slot_hashes[1].0, last_block);
+        if alpenglow {
+            assert_eq!(
+                svm.slot_for_commitment(&CommitmentConfig::finalized()),
+                last_block
+            );
+        }
         for _ in 0..=svm.finalization_slot_threshold() {
             svm.confirm_current_block().unwrap();
         }
@@ -7976,9 +8012,9 @@ mod tests {
         let produced: Vec<Slot> = blocks.iter().map(|block| block.slot).collect();
         assert_eq!(roots, produced[..roots.len()]);
         assert!(roots.contains(&last_block) && roots.contains(&landing));
-        // Around the jump, Geyser hears each block's entry, then its metadata, Processed and
-        // Confirmed; the landing announced on the last block before content can reach it; each
-        // block rooted once, with its parent; and nothing for a skipped slot.
+        // Around the jump, Geyser hears each block's entry, then Completed, its metadata,
+        // Processed and Confirmed; the landing announced on the last block before content can
+        // reach it; each block rooted once, with its parent; and nothing for a skipped slot.
         let lifecycle: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
@@ -7996,23 +8032,35 @@ mod tests {
             .filter(|(slot, ..)| (last_block..=landing).contains(slot))
             .collect();
         let (last, before) = (last_block, last_block - 1);
-        let expected = [
+        let mut expected = vec![
             (last, "CreatedBank", Some(before)),
             (last, "Entry", None),
+            (last, "Completed", None),
             (last, "BlockMeta", None),
             (last, "Processed", Some(before)),
             (last, "Confirmed", None),
+        ];
+        if alpenglow {
+            expected.push((last, "Rooted", Some(before)));
+        }
+        expected.extend([
             (last + 1, "CreatedBank", Some(last)),
             (last + 50, "CreatedBank", Some(last)),
             (landing, "CreatedBank", Some(last)),
             (landing, "Entry", None),
+            (landing, "Completed", None),
             (landing, "BlockMeta", None),
             (landing, "Processed", Some(last)),
             (landing, "Confirmed", None),
-            (last, "Rooted", Some(before)),
-            (landing, "Rooted", Some(last)),
-        ]
-        .map(|(slot, status, parent)| (slot, status.to_string(), parent));
+        ]);
+        if !alpenglow {
+            expected.push((last, "Rooted", Some(before)));
+        }
+        expected.push((landing, "Rooted", Some(last)));
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(slot, status, parent)| (slot, status.to_string(), parent))
+            .collect();
         assert_eq!(lifecycle, expected);
         let finalized: Vec<Slot> = finalized_blocks
             .try_iter()
