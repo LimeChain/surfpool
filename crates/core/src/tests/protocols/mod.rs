@@ -14,6 +14,7 @@ pub mod goonfi;
 pub mod humidifi;
 pub mod kamino;
 pub mod meteora;
+pub mod openbook;
 pub mod pancakeswap;
 pub mod phoenix;
 pub mod pump;
