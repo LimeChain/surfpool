@@ -106,8 +106,8 @@ has shipped. The `Market` and `OpenOrdersAccount` layouts are the same in both.
 
 # Testing
 
-`crates/core/src/tests/openbook/` fetches five busy markets and a live open orders account from
-mainnet, checks that they round-trip through the bundled IDL unchanged, and checks that writing
+`crates/core/src/tests/protocols/openbook/` fetches five busy markets and a live open orders account
+from mainnet, checks that they round-trip through the bundled IDL unchanged, and checks that writing
 every template field changes only its target bytes. Its last two tests run the deployed program
 against accounts a registered scenario has overridden, through `register_scenario` and the
 materializer as a scenario sent over RPC would be:
