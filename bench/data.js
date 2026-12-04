@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796291441042,
+  "lastUpdate": 1796371608042,
   "repoUrl": "https://github.com/LimeChain/surfpool",
   "entries": {
     "surfpool throughput": [
@@ -359,6 +359,66 @@ window.BENCHMARK_DATA = {
             "name": "send_tx_no_profiling/tps_confirmed",
             "value": 1656.1821868787606,
             "range": "1619.5..1663.2",
+            "unit": "tx/s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "160472666+NikkiAung@users.noreply.github.com",
+            "name": "Aung Nanda Oo",
+            "username": "NikkiAung"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "679d776b10c7bfad6a831c57dc153891e0afc5b0",
+          "message": "refactor(core,mcp): remove idle expiry (#946)\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-03T22:52:29-05:00",
+          "tree_id": "bbdce592d778b718b44ba9bfda911d6f2d625fac",
+          "url": "https://github.com/LimeChain/surfpool/commit/679d776b10c7bfad6a831c57dc153891e0afc5b0"
+        },
+        "date": 1796371607498,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "gpa/rps",
+            "value": 107.3,
+            "range": "103.1..109.3",
+            "unit": "req/s"
+          },
+          {
+            "name": "reads/rps",
+            "value": 8511.1,
+            "range": "8072.5..8521.5",
+            "unit": "req/s"
+          },
+          {
+            "name": "send_tx_default/send_rate",
+            "value": 1676.5,
+            "range": "1617.9..1680.3",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_default/tps_confirmed",
+            "value": 1637.6943605979195,
+            "range": "1581.9..1638.5",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_no_profiling/send_rate",
+            "value": 1695.5,
+            "range": "1660.0..1713.2",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_no_profiling/tps_confirmed",
+            "value": 1657.6269929855869,
+            "range": "1616.5..1676.5",
             "unit": "tx/s"
           }
         ]
