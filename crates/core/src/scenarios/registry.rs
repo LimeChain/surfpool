@@ -1738,12 +1738,15 @@ templates: []
             !openbook.is_empty(),
             "the OpenBook v2 templates are registered"
         );
-        for template in std::iter::once("pyth-price-feed-v2").chain(
-            phoenix
-                .iter()
-                .chain(openbook.iter())
-                .map(|template| template.id.as_str()),
-        ) {
+        for template in ["pyth-price-feed-v2", "pyth-core-compatible-price-feed-v2"]
+            .into_iter()
+            .chain(
+                phoenix
+                    .iter()
+                    .chain(openbook.iter())
+                    .map(|template| template.id.as_str()),
+            )
+        {
             assert!(
                 tagged.contains(&template),
                 "{template} must be clock-sensitive"
