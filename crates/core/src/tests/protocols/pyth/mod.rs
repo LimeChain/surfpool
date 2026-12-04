@@ -215,7 +215,7 @@ async fn each_override_keeps_the_price_account_it_writes_published() {
         scenario.add_override(override_of(&published, 0, "price_message.publish_time", 1));
         scenario.add_override(override_of(&stopped, 0, "price_message.price", PRICE));
         let mut stop = override_of(&stopped, STOP_SLOT, "price_message.price", STOP_PRICE);
-        stop.keep_alive = Some(vec![]);
+        stop.keep_alive = Some(serde_json::json!([]));
         scenario.add_override(stop);
         locker.register_scenario(scenario, None).unwrap();
 

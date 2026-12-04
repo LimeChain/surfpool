@@ -4691,6 +4691,96 @@ fn boot_simnet_with_features(
     })
 }
 
+// Regression: `solana program deploy` from Agave 4.5 sends its buffer writes with
+// `tpu-client-next`, which looks the leader's TPU QUIC socket up with `getClusterNodes`, follows
+// slots with `slotsUpdatesSubscribe` and never falls back to `sendTransaction`. Surfpool
+// advertised the socket without listening on it, so the writes vanished and the deploy ended in
+// "Blockhash expired". It also never sent a `completed` slot update, which the client waits for
+// before it shuts down.
+#[tokio::test(flavor = "multi_thread")]
+async fn tpu_client_lands_a_transaction_and_shuts_down() {
+    use solana_tpu_client_next::{
+        ClientBuilder, node_address_service::LeaderTpuCacheServiceConfig,
+        websocket_node_address_service::WebsocketNodeAddressService,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let payer = Keypair::new();
+    let bind_host = "127.0.0.1";
+    let bind_port = get_free_port().unwrap();
+    let ws_port = get_free_port().unwrap();
+    let config = SurfpoolConfig {
+        simnets: vec![SimnetConfig {
+            slot_time: 50,
+            offline_mode: true,
+            remote_rpc_url: None,
+            airdrop_addresses: vec![payer.pubkey()],
+            airdrop_token_amount: LAMPORTS_PER_SOL,
+            ..SimnetConfig::default()
+        }],
+        rpc: RpcConfig {
+            bind_host: bind_host.to_string(),
+            bind_port,
+            ws_port,
+            ..RpcConfig::default()
+        },
+        ..SurfpoolConfig::default()
+    };
+    let (surfnet_svm, simnet_events_rx, geyser_events_rx) = TestType::no_db().initialize_svm();
+    let (simnet_commands_tx, simnet_commands_rx) = unbounded();
+    let _runloop = spawn_runloop(
+        SurfnetSvmLocker::new(surfnet_svm),
+        config,
+        (simnet_commands_tx, simnet_commands_rx),
+        geyser_events_rx,
+    )
+    .expect("the runloop should start");
+    wait_for_ready(&simnet_events_rx).expect("the surfnet should start");
+
+    let rpc_client = Arc::new(RpcClient::new(format!("http://{bind_host}:{bind_port}")));
+    let cancel = CancellationToken::new();
+    let leader_updater = WebsocketNodeAddressService::run(
+        rpc_client.clone(),
+        format!("ws://{bind_host}:{ws_port}"),
+        LeaderTpuCacheServiceConfig::default(),
+        cancel.child_token(),
+    )
+    .await
+    .expect("the leader's TPU socket should be discoverable");
+    let (transaction_sender, tpu_client) = ClientBuilder::new(Box::new(leader_updater))
+        .cancel_token(cancel.child_token())
+        .bind_socket(std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+        .build()
+        .unwrap();
+
+    let recipient = Pubkey::new_unique();
+    let transaction = Transaction::new_signed_with_payer(
+        &[transfer(&payer.pubkey(), &recipient, LAMPORTS_PER_SOL / 2)],
+        Some(&payer.pubkey()),
+        &[&payer],
+        rpc_client.get_latest_blockhash().await.unwrap(),
+    );
+    transaction_sender
+        .send_transaction(bincode::serialize(&transaction).unwrap())
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while rpc_client.get_balance(&recipient).await.unwrap() != LAMPORTS_PER_SOL / 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the transaction sent over TPU never landed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    drop(transaction_sender);
+    tokio::time::timeout(Duration::from_secs(10), tpu_client.shutdown())
+        .await
+        .expect("the TPU client should shut down")
+        .unwrap();
+}
+
 // Regression #814: transaction-mode follow-up blocks must return to the
 // command queue, so a transaction submitted during finalization is processed
 // before the first transaction completes its full finalization window.
@@ -5040,15 +5130,22 @@ fn test_time_travel_absolute_timestamp(test_type: TestType) {
 
 /// A time travel to a slot at a given time lands there at that time, not at the time the slot
 /// time extrapolates, and leaves the time of every block before the jump as it was.
-#[test]
-fn time_travel_to_a_slot_at_a_time() {
+#[test_case(false; "tower_bft")]
+#[test_case(true; "alpenglow")]
+fn time_travel_to_a_slot_at_a_time(alpenglow: bool) {
     use crate::rpc::full::{Full, SurfpoolFullRpc};
 
     let slot_time = 1_000;
-    let simnet = boot_simnet(
+    let features = if alpenglow {
+        SvmFeatureConfig::new().enable(agave_feature_set::alpenglow::id())
+    } else {
+        SvmFeatureConfig::new().disable(agave_feature_set::alpenglow::id())
+    };
+    let simnet = boot_simnet_with_features(
         BlockProductionMode::Manual,
         Some(slot_time),
         TestType::no_db(),
+        features,
     )
     .expect("the simnet should boot");
     let svm_locker = simnet.locker.clone();
@@ -5105,12 +5202,16 @@ fn time_travel_to_a_slot_at_a_time() {
         .clone()
         .unwrap();
     assert_eq!(
-        status.confirmation_status
-            == Some(solana_transaction_status::TransactionConfirmationStatus::Finalized),
-        status.slot <= finalized
+        status.confirmation_status,
+        Some(if alpenglow {
+            solana_transaction_status::TransactionConfirmationStatus::Finalized
+        } else {
+            solana_transaction_status::TransactionConfirmationStatus::Confirmed
+        })
     );
-    // Skipped slots are no confirmations: the two blocks after it, then the landing.
-    assert_eq!(status.confirmations, Some(3));
+    assert_eq!(status.slot <= finalized, alpenglow);
+    // The gap adds no confirmations; Alpenglow has already finalized the transaction.
+    assert_eq!(status.confirmations, if alpenglow { None } else { Some(3) });
 
     let clock = svm_locker.with_svm_reader(|svm| svm.inner.get_sysvar::<Clock>());
     assert_eq!(
@@ -5119,9 +5220,10 @@ fn time_travel_to_a_slot_at_a_time() {
     );
     confirm_block();
     confirm_block();
-    // Under TowerBFT, a block's time is the Clock its transactions read.
-    assert_eq!(block_time(landing), Some(a_day_ago as i64));
-    assert_eq!(block_time(landing + 1), Some(a_day_ago as i64 + 1));
+    // Alpenglow stamps the block at its end; TowerBFT uses its opening Clock.
+    let landed_block_time = a_day_ago as i64 + i64::from(alpenglow);
+    assert_eq!(block_time(landing), Some(landed_block_time));
+    assert_eq!(block_time(landing + 1), Some(landed_block_time + 1));
     assert_eq!(block_time(before_jump), time_before_jump);
 
     // The slot open when the travel is asked for is closed by the time it lands: it lands on
@@ -8842,6 +8944,7 @@ async fn test_ws_slots_updates_subscribe_manual_advancement(test_type: TestType)
     // observe the per-block lifecycle variants. Root timing is covered separately
     // by the feature-dependent finalization test.
     let mut saw_created_bank = false;
+    let mut saw_completed = false;
     let mut saw_frozen = false;
     let mut saw_optimistic_confirmation = false;
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -8853,14 +8956,19 @@ async fn test_ws_slots_updates_subscribe_manual_advancement(test_type: TestType)
         };
         match event.as_ref() {
             SlotUpdate::CreatedBank { .. } => saw_created_bank = true,
+            SlotUpdate::Completed { .. } => saw_completed = true,
             SlotUpdate::Frozen { .. } => saw_frozen = true,
             SlotUpdate::OptimisticConfirmation { .. } => saw_optimistic_confirmation = true,
             _ => {}
         }
-        if saw_created_bank && saw_frozen && saw_optimistic_confirmation {
+        if saw_created_bank && saw_completed && saw_frozen && saw_optimistic_confirmation {
             break;
         }
     }
+
+    // TPU clients follow the leader schedule with this one, and Agave 4.5's
+    // `solana program deploy` hangs on shutdown until one arrives.
+    assert!(saw_completed, "Should observe Completed slot update event");
 
     assert!(
         saw_created_bank,
@@ -10738,6 +10846,9 @@ fn test_nonce_accounts() {
         }
         _ => panic!("Nonce account is not initialized"),
     };
+
+    // A durable nonce cannot advance in the slot where it was initialized.
+    svm_locker.with_svm_writer(|svm| svm.confirm_current_block().unwrap());
 
     let to_pubkey = Pubkey::new_unique();
     // Use the nonce in a transaction
@@ -13390,4 +13501,257 @@ async fn test_v1_tx_insufficient_compute_unit_limit_rejects_transaction() {
         &recipient,
         "invalid v1 transaction should not execute the transfer",
     );
+}
+
+fn cheatcode_context(svm_locker: &SurfnetSvmLocker) -> RunloopContext {
+    let (simnet_commands_tx, _) = crossbeam_unbounded::<SimnetCommand>();
+    let (plugin_commands_tx, _) = crossbeam_channel::unbounded::<PluginCommand>();
+    RunloopContext {
+        id: None,
+        svm_locker: svm_locker.clone(),
+        simnet_commands_tx,
+        remote_rpc_client: None,
+        rpc_config: RpcConfig::default(),
+        cheatcode_config: CheatcodeConfig::new(),
+        plugin_commands_tx,
+    }
+}
+
+fn token_2022_mint_supply(svm_locker: &SurfnetSvmLocker, mint: &Pubkey) -> u64 {
+    let account = svm_locker
+        .with_svm_reader(|svm| svm.inner.get_account(mint).unwrap())
+        .expect("mint should exist");
+    StateWithExtensions::<spl_token_2022_interface::state::Mint>::unpack(&account.data)
+        .expect("mint should unpack")
+        .base
+        .supply
+}
+
+/// A Token-2022 mint written by `surfnet_setMint` is one the real program mints
+/// from and transfers on.
+#[test_case(TestType::sqlite(); "with on-disk sqlite db")]
+#[test_case(TestType::in_memory(); "with in-memory sqlite db")]
+#[test_case(TestType::no_db(); "with no db")]
+#[cfg_attr(feature = "postgres", test_case(TestType::postgres(); "with postgres db"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_set_mint_then_mint_to_and_transfer_checked(test_type: TestType) {
+    use spl_associated_token_account_interface::{
+        address::get_associated_token_address_with_program_id,
+        instruction::create_associated_token_account,
+    };
+    use spl_token_2022_interface::instruction::{mint_to, transfer_checked};
+    use surfpool_types::types::{MintUpdate, SetSomeAccount};
+
+    let (svm_instance, _simnet_events_rx, _geyser_events_rx) = test_type.initialize_svm();
+    let svm_locker = SurfnetSvmLocker::new(svm_instance);
+    let context = cheatcode_context(&svm_locker);
+    let token_program = spl_token_2022_interface::id();
+    let authority = Keypair::new();
+    let recipient = Keypair::new();
+    let mint = Keypair::new().pubkey();
+    let decimals = 6u8;
+
+    svm_locker
+        .airdrop(&authority.pubkey(), 10 * LAMPORTS_PER_SOL)
+        .unwrap()
+        .unwrap();
+
+    SurfnetCheatcodesRpc::empty()
+        .set_mint(
+            Some(context),
+            mint.to_string(),
+            MintUpdate {
+                decimals: Some(decimals),
+                mint_authority: Some(SetSomeAccount::Account(authority.pubkey().to_string())),
+                supply: Some(0),
+                ..Default::default()
+            },
+            Some(token_program.to_string()),
+        )
+        .await
+        .expect("setMint should succeed");
+
+    let authority_ata =
+        get_associated_token_address_with_program_id(&authority.pubkey(), &mint, &token_program);
+    let recipient_ata =
+        get_associated_token_address_with_program_id(&recipient.pubkey(), &mint, &token_program);
+    let minted = 1_000_000u64;
+    let sent = 250_000u64;
+    let instructions = [
+        create_associated_token_account(
+            &authority.pubkey(),
+            &authority.pubkey(),
+            &mint,
+            &token_program,
+        ),
+        create_associated_token_account(
+            &authority.pubkey(),
+            &recipient.pubkey(),
+            &mint,
+            &token_program,
+        ),
+        mint_to(
+            &token_program,
+            &mint,
+            &authority_ata,
+            &authority.pubkey(),
+            &[],
+            minted,
+        )
+        .unwrap(),
+        transfer_checked(
+            &token_program,
+            &authority_ata,
+            &mint,
+            &recipient_ata,
+            &authority.pubkey(),
+            &[],
+            sent,
+            decimals,
+        )
+        .unwrap(),
+    ];
+    let blockhash = svm_locker.with_svm_reader(|svm| svm.latest_blockhash());
+    let message = Message::new_with_blockhash(&instructions, Some(&authority.pubkey()), &blockhash);
+    let tx =
+        VersionedTransaction::try_new(VersionedMessage::Legacy(message), &[&authority]).unwrap();
+    let result = svm_locker.with_svm_writer(|svm| svm.send_transaction(tx, false, false));
+    assert!(
+        result.is_ok(),
+        "mint_to and transfer_checked failed: {:?}",
+        result.err()
+    );
+
+    assert_eq!(
+        token_2022_account_balance(&svm_locker, &authority_ata),
+        minted - sent
+    );
+    assert_eq!(
+        token_2022_account_balance(&svm_locker, &recipient_ata),
+        sent
+    );
+    assert_eq!(token_2022_mint_supply(&svm_locker, &mint), minted);
+}
+
+/// The confidential-transfer authority `surfnet_setMint` writes is the one
+/// Token-2022 accepts for `ApproveAccount`, and no other key is.
+#[test_case(TestType::sqlite(); "with on-disk sqlite db")]
+#[test_case(TestType::in_memory(); "with in-memory sqlite db")]
+#[test_case(TestType::no_db(); "with no db")]
+#[cfg_attr(feature = "postgres", test_case(TestType::postgres(); "with postgres db"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_set_mint_confidential_authority_approves_account(test_type: TestType) {
+    use spl_associated_token_account_interface::address::get_associated_token_address_with_program_id;
+    use spl_token_2022_interface::extension::confidential_transfer::{
+        ConfidentialTransferAccount, instruction::approve_account,
+    };
+    use surfpool_types::types::{
+        ConfidentialTransferAccountUpdate, ConfidentialTransferMintUpdate, MintUpdate,
+        TokenAccountUpdate,
+    };
+
+    let (svm_instance, _simnet_events_rx, _geyser_events_rx) = test_type.initialize_svm();
+    let svm_locker = SurfnetSvmLocker::new(svm_instance);
+    let context = cheatcode_context(&svm_locker);
+    let rpc_server = SurfnetCheatcodesRpc::empty();
+    let token_program = spl_token_2022_interface::id();
+    let authority = Keypair::new();
+    let impostor = Keypair::new();
+    let owner = Keypair::new();
+    let mint = Keypair::new().pubkey();
+
+    for payer in [&authority, &impostor] {
+        svm_locker
+            .airdrop(&payer.pubkey(), 10 * LAMPORTS_PER_SOL)
+            .unwrap()
+            .unwrap();
+    }
+
+    rpc_server
+        .set_mint(
+            Some(context.clone()),
+            mint.to_string(),
+            MintUpdate {
+                decimals: Some(2),
+                confidential: Some(ConfidentialTransferMintUpdate {
+                    authority: Some(Some(authority.pubkey().to_string())),
+                    auto_approve_new_accounts: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Some(token_program.to_string()),
+        )
+        .await
+        .expect("setMint should succeed");
+
+    let token_account =
+        get_associated_token_address_with_program_id(&owner.pubkey(), &mint, &token_program);
+    let keys = rpc_server
+        .derive_confidential_keys(
+            Some(context.clone()),
+            crate::types::confidential_key_signature(&owner, &token_account),
+        )
+        .expect("deriveConfidentialKeys should succeed")
+        .value;
+    rpc_server
+        .set_token_account(
+            Some(context),
+            owner.pubkey().to_string(),
+            mint.to_string(),
+            TokenAccountUpdate {
+                confidential: Some(ConfidentialTransferAccountUpdate {
+                    elgamal_pubkey: keys.elgamal_pubkey,
+                    aes_key: Some(keys.aes_key),
+                    amount: Some(0),
+                    approved: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Some(token_program.to_string()),
+        )
+        .await
+        .expect("setTokenAccount should succeed");
+
+    let approved = || {
+        let account = svm_locker
+            .with_svm_reader(|svm| svm.inner.get_account(&token_account).unwrap())
+            .expect("token account should exist");
+        let state =
+            StateWithExtensions::<spl_token_2022_interface::state::Account>::unpack(&account.data)
+                .expect("token account should unpack");
+        bool::from(
+            state
+                .get_extension::<ConfidentialTransferAccount>()
+                .expect("confidential extension should be present")
+                .approved,
+        )
+    };
+    let approve = |signer: &Keypair| {
+        let ix =
+            approve_account(&token_program, &token_account, &mint, &signer.pubkey(), &[]).unwrap();
+        let blockhash = svm_locker.with_svm_reader(|svm| svm.latest_blockhash());
+        let message = Message::new_with_blockhash(&[ix], Some(&signer.pubkey()), &blockhash);
+        let tx =
+            VersionedTransaction::try_new(VersionedMessage::Legacy(message), &[signer]).unwrap();
+        svm_locker.with_svm_writer(|svm| svm.send_transaction(tx, false, false))
+    };
+
+    assert!(!approved(), "the account should start unapproved");
+    assert!(
+        approve(&impostor).is_err(),
+        "a key other than the mint's confidential authority should not approve"
+    );
+    assert!(
+        !approved(),
+        "a refused approval should leave the account unapproved"
+    );
+    let result = approve(&authority);
+    assert!(
+        result.is_ok(),
+        "approval by the authority failed: {:?}",
+        result.err()
+    );
+    assert!(approved(), "the account should read back approved");
 }
