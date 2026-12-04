@@ -95,9 +95,8 @@ Every pool on that tier shares the account, so the change reaches all of them.
 # IDL
 
 `v1/idl.json` is the IDL PancakeSwap publishes on chain in its Anchor IDL account
-`CAD7TZySgk4RkqyAkGu3bJFvf8itWsfTtpViRK8TJrKf`, as written in slot 348011868, indented with two
-spaces like the other bundled IDLs. Only whitespace changed: `jq -j -c . v1/idl.json` gives back the
-on-chain bytes.
+`CAD7TZySgk4RkqyAkGu3bJFvf8itWsfTtpViRK8TJrKf`, indented with two spaces like the other bundled
+IDLs. Only whitespace changed: `jq -j -c . v1/idl.json` gives back the on-chain bytes.
 
 | IDL | sha256 |
 |---|---|
