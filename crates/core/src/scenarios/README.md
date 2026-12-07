@@ -16,7 +16,6 @@ Protocols that are natively supported by Surfpool will have their IDLs included 
 - **Pyth v2** - Price oracle with 4 price feed templates (SOL/USD, BTC/USD, ETH/BTC, ETH/USD)
 - **Chainlink** - Data feeds of the Store program, with a template for a feed's latest round. See [protocols/chainlink/README.md](./protocols/chainlink/README.md)
 - **Jupiter v6** - DEX aggregator with TokenLedger manipulation template
-- **Switchboard On-Demand** - On-demand oracle with QuoteAccount override template
 - **Kamino** – Lending (v1.27.0), Scope oracle, Farms, Swap/LIMO, Earn vaults and Liquidity, across six programs. See [protocols/kamino/README.md](./protocols/kamino/README.md)
 - **BisonFi v3** – Proprietary market maker with price, depth and spread templates; its quote and market tick are kept alive. See [protocols/bisonfi/README.md](./protocols/bisonfi/README.md)
 - **Pump v1** - Bonding curve launchpad with curve reserve and global config override templates
@@ -24,10 +23,13 @@ Protocols that are natively supported by Surfpool will have their IDLs included 
 - **PumpSwap v1** - Constant-product AMM with pool state and global config override templates, including canonical pool derivation for migrated pump.fun coins
 - **GoonFi V2** - Proprietary market maker (no published IDL), with price, reference-band, size-impact and vault-inventory templates; its oracle is kept alive and callers choose the market, oracle or vault account. See [protocols/goonfi/v2/README.md](./protocols/goonfi/v2/README.md)
 - **HumidiFi v8** - Proprietary market maker (no published IDL), with price, spread and vault-inventory templates; its quote is kept alive. Callers choose the market or vault account. See [protocols/humidifi/v8/README.md](./protocols/humidifi/v8/README.md)
+- **OpenBook v2** - Central limit order book with a market fee, expiry and deposit template and an open orders position template; callers choose the market or open orders account. See [protocols/openbook/v2/README.md](./protocols/openbook/v2/README.md)
  - **SolFi v2** – Proprietary market maker (no published IDL, not Anchor), with price, size-impact,
    swap-pressure and vault-inventory templates; its oracle is kept alive. See
    [protocols/solfi/v2/README.md](./protocols/solfi/v2/README.md)
 - **Whirlpool v1** - Orca's concentrated-liquidity AMM, addressed by pool, with the shared fee config override template. See [protocols/whirlpool/README.md](./protocols/whirlpool/README.md)
+- **Meteora DLMM / DAMM v2** - Dynamic liquidity market maker and constant-product pools, with by-address pool templates covering price, status, and fees. See [protocols/meteora/README.md](./protocols/meteora/README.md)
+- **Raydium AMM v4 / CLMM / CPMM** - Classic constant-product pools, concentrated-liquidity pools and CP-Swap pools, with pool state, fees, and swap stats override templates. See [protocols/raydium/README.md](./protocols/raydium/README.md)
 
 For custom protocols, an IDL can be registered at runtime using the [`surfnet_registerIdl`](https://docs.surfpool.run/rpc/cheatcodes#surfnet-registeridl) RPC cheatcode.
 
@@ -52,13 +54,14 @@ it skips are never applied; step one slot at a time to play a scenario under a p
 
 ### On-chain integration tests
 
-Byte-level Kamino and BisonFi coverage lives in `crates/core/src/tests/kamino/` and
-`crates/core/src/tests/bisonfi/`. These tests fetch real accounts from mainnet, so they need a
-network connection and are compiled only behind a feature:
+Byte-level Kamino, BisonFi and OpenBook v2 coverage lives in `crates/core/src/tests/kamino/`,
+`crates/core/src/tests/bisonfi/` and `crates/core/src/tests/openbook/`. These tests fetch real
+accounts from mainnet, so they need a network connection and are compiled only behind a feature:
 
 ```
 cargo test -p surfpool-core --features integration-tests kamino
 cargo test -p surfpool-core --features integration-tests bisonfi
+cargo test -p surfpool-core --features integration-tests openbook
 ```
 
 Set `SURFPOOL_TEST_RPC_URL` to use a private endpoint instead of the public one. The default test
@@ -133,6 +136,13 @@ that slot's overrides, until the network is reset. An override of one of those f
 never takes effect. An account not yet in the surfnet is fetched from the remote first, unless it,
 or its owner with its owned accounts, is marked offline. Keep-alive is kept in memory only: after a restart on a persistent database it stops
 until an importing override plays again.
+
+An override can turn keep-alive off for the account it writes with `"keepAlive": []`, as `keep_alive: []`
+does for a template. From that override's slot on, nothing rewrites the account, including keep-alive
+that earlier overrides started, so its fields age as the clock moves on, for example to test a stale
+price. The override must write a value for this to take effect. Without the field, the template's
+keep-alive applies as usual. To keep fresh an account a transaction reads but no scenario names, give
+it an override of its own.
 
 ### Override Templates
 Directly using the `surfnet_registerScenario` endpoint requires building out a map of account keys that are specific to the schema of the account that is being written to.

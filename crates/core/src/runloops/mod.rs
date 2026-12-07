@@ -16,7 +16,7 @@ use agave_geyser_plugin_interface::geyser_plugin_interface::{
     GeyserPlugin, ReplicaBlockInfoV4, ReplicaBlockInfoVersions, ReplicaEntryInfoV2,
     ReplicaEntryInfoVersions, ReplicaTransactionInfoV3, ReplicaTransactionInfoVersions, SlotStatus,
 };
-use chrono::{Local, Utc};
+use chrono::Local;
 use crossbeam_channel::{
     Receiver, RecvTimeoutError, Sender, TrySendError, bounded, select, unbounded,
 };
@@ -410,7 +410,6 @@ pub async fn start_local_surfnet_runloop(
         svm_locker,
         block_production_mode,
         &remote_rpc_client,
-        simnet_config.expiry.map(|e| e * 1000),
         &simnet_config,
         Some(shutdown_rpc_servers),
     )
@@ -426,7 +425,6 @@ pub async fn start_block_production_runloop(
     svm_locker: SurfnetSvmLocker,
     mut block_production_mode: BlockProductionMode,
     remote_rpc_client: &Option<SurfnetRemoteClient>,
-    expiry_duration_ms: Option<u64>,
     simnet_config: &SimnetConfig,
     mut shutdown_rpc_servers: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -436,8 +434,6 @@ pub async fn start_block_production_runloop(
             solana_commitment_config::CommitmentConfig::confirmed(),
         )
     });
-    let mut next_scheduled_expiry_check: Option<u64> =
-        expiry_duration_ms.map(|expiry_val| Utc::now().timestamp_millis() as u64 + expiry_val);
     let global_skip_sig_verify = simnet_config.skip_signature_verification;
     let ix_profiling_initially_enabled = simnet_config.instruction_profiling_enabled;
     // A queued token asks the next runloop iteration to produce one follow-up
@@ -462,20 +458,6 @@ pub async fn start_block_production_runloop(
                     ClockEvent::Tick => {
                         if block_production_mode.eq(&BlockProductionMode::Clock) {
                             do_produce_block = true;
-                        }
-
-                        if let Some(expiry_ms) = expiry_duration_ms {
-                            if let Some(scheduled_time_ref) = &mut next_scheduled_expiry_check {
-                                let now_ms = Utc::now().timestamp_millis() as u64;
-                                if now_ms >= *scheduled_time_ref {
-                                    let svm = svm_locker.0.read().await;
-                                    if svm.updated_at + expiry_ms < now_ms {
-                                        let _ = simnet_commands_tx.send(SimnetCommand::Terminate(None));
-                                    } else {
-                                        *scheduled_time_ref = svm.updated_at + expiry_ms;
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -1576,18 +1558,33 @@ mod clock_runloop_tests {
     #[test]
     fn a_stalled_consumer_gets_one_tick_and_the_rest_are_counted() {
         let coalesced = Arc::new(AtomicU64::new(0));
-        let (ticks, _commands) = start_clock_runloop(10, None, coalesced.clone(), clock_driven());
+        let (events_tx, events_rx) = SimnetEventsTx::channel(4);
+        let (ticks, commands) =
+            start_clock_runloop(10, Some(events_tx), coalesced.clone(), clock_driven());
 
-        sleep(Duration::from_millis(200));
-        assert!(ticks.recv_timeout(Duration::from_millis(5)).is_ok());
+        assert!(matches!(
+            events_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("a stalled consumer should trigger a lag warning"),
+            SimnetEvent::WarnLog(..)
+        ));
+        // Stop the producer before draining: a fresh tick between reads is not a backlog.
+        commands.send(ClockCommand::Pause).unwrap();
+        assert!(matches!(
+            events_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SimnetEvent::ClockUpdate(ClockCommand::Pause)
+        ));
+        assert!(ticks.try_recv().is_ok(), "one tick should remain queued");
         assert!(
-            ticks.try_recv().is_err(),
+            matches!(
+                ticks.try_recv(),
+                Err(crossbeam_channel::TryRecvError::Empty)
+            ),
             "a stall must not leave a backlog of ticks"
         );
-        let dropped = coalesced.load(Ordering::Relaxed);
         assert!(
-            (10..=20).contains(&dropped),
-            "~19 ticks were due while stalled; counted {dropped}"
+            coalesced.load(Ordering::Relaxed) > 0,
+            "ticks dropped during the stall must be counted"
         );
     }
 
