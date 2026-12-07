@@ -25,6 +25,10 @@ const IDLS: &[(&str, &str)] = &[
         "https://raw.githubusercontent.com/pump-fun/pump-public-docs/main/idl/pump.json",
     ),
     (
+        "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG",
+        "https://raw.githubusercontent.com/MeteoraAg/damm-v2-sdk/main/src/idl/cp_amm.json",
+    ),
+    (
         "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
         "https://raw.githubusercontent.com/pump-fun/pump-public-docs/main/idl/pump_amm.json",
     ),
