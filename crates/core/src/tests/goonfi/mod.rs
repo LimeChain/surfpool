@@ -157,6 +157,9 @@ const ALL_MARKETS: [&str; 36] = [
     "kGfQmgrNaU6xq3jVr19oNBP5DmNpivohDf6k77CocpM",
 ];
 
+/// What the maker rests the oracle's size-penalty multiplier at (bytes 20..24, millionths): 1x.
+const RESTING_PENALTY_MULTIPLIER: u32 = 1_000_000;
+
 /// How many featured markets the behavioural tests replay.
 const FIXTURES: usize = 3;
 /// A fixture's vaults each hold at least this many times the test trade.
@@ -267,6 +270,13 @@ async fn fixtures() -> Arc<Vec<GoonfiFixture>> {
                         def.pair
                     );
                 }
+                // The maker publishes a multiplier on every size penalty with each quote, and for
+                // a few slots at a time raises it as far as 50 times, where fills reject with 0x26.
+                // The fixtures carry the quote as keep-alive republishes it one slot on: the slot
+                // it was read with and the multiplier at rest.
+                let mut oracle = oracle.clone();
+                oracle.data =
+                    goonfi_keep_alive(&oracle.data, u64::from(u32_at(&oracle.data, 16)) + 1);
                 let mints = fetch(&[&base_mint.to_string(), &quote_mint.to_string()]).await;
                 let decimals = |mint: &Account| u32::from(mint.data[44]);
                 // About 100 quote tokens each way, so no current price or balance is pinned.
@@ -285,7 +295,7 @@ async fn fixtures() -> Arc<Vec<GoonfiFixture>> {
                     elf: elf.clone(),
                     global: global.clone(),
                     market: a[0].clone(),
-                    oracle: a[1].clone(),
+                    oracle,
                     base_vault: a[2].clone(),
                     quote_vault: a[3].clone(),
                     base_mint: (base_mint, mints[0].clone()),
@@ -639,11 +649,16 @@ async fn goonfi_templates_write_only_proven_bytes_on_every_market() {
         );
 
         let fresh = goonfi_keep_alive(&upstream.oracle, slot + 100);
-        assert_writes_within(&upstream.oracle, &fresh, 16..20, "keep-alive");
+        assert_writes_within(&upstream.oracle, &fresh, 16..24, "keep-alive");
         assert_eq!(
             u64::from(u32_at(&fresh, 16)),
             slot + 99,
             "keep-alive stamps the quote one slot back"
+        );
+        assert_eq!(
+            u32_at(&fresh, 20),
+            RESTING_PENALTY_MULTIPLIER,
+            "keep-alive rests the penalty multiplier"
         );
 
         let band = apply_raw(
@@ -752,10 +767,13 @@ async fn goonfi_scenario_materializes_every_collection_through_surfnet_svm() {
     let payout_capacity = expected / 2;
 
     let (mut svm, _simnet_events_rx, _geyser_events_rx) = SurfnetSvm::default();
-    // The surfnet starts at the fixture's slot, as a surfnet forked at that moment would.
+    // The surfnet starts at the fixture's slot, as a surfnet forked at that moment would, and read
+    // the oracle while the maker had its penalty multiplier raised.
     svm.set_latest_absolute_slot(fixture.slot);
+    let mut raised = fixture.oracle.clone();
+    raised.data[20..24].copy_from_slice(&(50 * RESTING_PENALTY_MULTIPLIER).to_le_bytes());
     for (address, seeded) in [
-        (&fixture.def.oracle, &fixture.oracle),
+        (&fixture.def.oracle, &raised),
         (&fixture.def.market, &fixture.market),
         (&fixture.def.quote_vault, &fixture.quote_vault),
     ] {
@@ -845,6 +863,11 @@ async fn goonfi_scenario_materializes_every_collection_through_surfnet_svm() {
         u64::from(u32_at(&prepared.oracle, 16)),
         fixture.slot - 1,
         "keep-alive republishes the oracle in the scenario's first slot"
+    );
+    assert_eq!(
+        u32_at(&prepared.oracle, 20),
+        RESTING_PENALTY_MULTIPLIER,
+        "keep-alive rests the penalty multiplier the surfnet read raised"
     );
     assert_eq!(u64_at(&limited_quote_vault, 64), payout_capacity);
 
@@ -1090,10 +1113,23 @@ async fn goonfi_keep_alive_restamps_a_stale_quote_and_an_old_republication_rejec
     }
 }
 
-/// Equal penalties make trade size irrelevant, a curve that climbs with size makes a ten times
-/// larger trade fill worse per unit, and a direction without penalties rejects with 0xd.
+/// The sizes a market prices on `side`, smallest first: sales in base atoms, purchases in quote
+/// atoms. A point of size 0 is unused.
+fn size_points(market: &[u8], side: u8) -> Vec<u64> {
+    let offset = if side == SELL { 1472 } else { 1552 };
+    (0..10)
+        .map(|i| u64_at(market, offset + i * 8))
+        .filter(|size| *size > 0)
+        .collect()
+}
+
+/// Equal penalties make trade size irrelevant, a curve that climbs with size makes the larger of
+/// two trades fill worse per unit, and a direction without penalties rejects with 0xd.
 #[tokio::test]
 async fn goonfi_size_impact_prices_larger_trades_worse_on_the_fixture_markets() {
+    // GoonFi refuses a fill more than 5% below its quote with 0x26, so the rising curve tops out
+    // at 4%.
+    const STEP: u64 = 4_000;
     let fixtures = fixtures().await;
     for fixture in fixtures.iter() {
         let clock = fixture.slot + 1;
@@ -1106,28 +1142,40 @@ async fn goonfi_size_impact_prices_larger_trades_worse_on_the_fixture_markets() 
             ),
             ..fixture.upstream()
         };
-        // Basis points by which ten times the trade fills worse per unit than the trade itself.
-        let tenfold_cost = |state: &State, side: u8| {
-            let one = run(fixture, state, side, fixture.trade(side), clock)
-                .unwrap_or_else(|e| panic!("{} side {side} trade: {e}", fixture.def.pair));
-            let ten = run(fixture, state, side, fixture.trade(side) * 10, clock)
-                .unwrap_or_else(|e| panic!("{} side {side} tenfold trade: {e}", fixture.def.pair));
-            (1.0 - ten as f64 / (one as f64 * 10.0)) * 10_000.0
-        };
-
         let flat = curve(&|_| 10_000);
-        let rising = curve(&|i| 10_000 * (i as u64 % 10 + 1));
+        let rising = curve(&|i| STEP * (i as u64 % 10 + 1));
         for side in [SELL, BUY] {
-            let flat_cost = tenfold_cost(&flat, side);
+            // The two smallest sizes the market prices. A trade the size of a point pays that
+            // point's penalty, so they are a step of the rising curve apart wherever the maker has
+            // set its points.
+            let points = size_points(&fixture.market.data, side);
+            let &[small, large, ..] = points.as_slice() else {
+                panic!(
+                    "{} side {side} prices fewer than two sizes: {points:?}",
+                    fixture.def.pair
+                )
+            };
+            // Basis points by which `large` fills worse per unit than `small`.
+            let cost = |state: &State| {
+                let per_unit = |amount: u64| {
+                    run(fixture, state, side, amount, clock).unwrap_or_else(|e| {
+                        panic!("{} side {side} trade of {amount}: {e}", fixture.def.pair)
+                    }) as f64
+                        / amount as f64
+                };
+                (1.0 - per_unit(large) / per_unit(small)) * 10_000.0
+            };
+            let flat_cost = cost(&flat);
             assert!(
                 flat_cost.abs() < 1.0,
                 "{} side {side}: equal penalties still cost {flat_cost:.2} bp",
                 fixture.def.pair
             );
-            let rising_cost = tenfold_cost(&rising, side);
+            let rising_cost = cost(&rising);
             assert!(
-                rising_cost > 50.0,
-                "{} side {side}: a rising curve cost only {rising_cost:.2} bp",
+                rising_cost > 30.0,
+                "{} side {side}: a step of {STEP} millionths up the curve cost only \
+                 {rising_cost:.2} bp",
                 fixture.def.pair
             );
         }
@@ -1258,7 +1306,9 @@ fn whirlpool_buy_sol(
     svm.add_program(program, &rig.elf)
         .map_err(|e| format!("add_program: {e:?}"))?;
     let mut clock: solana_clock::Clock = svm.get_sysvar();
-    clock.unix_timestamp = fixture.unix_timestamp + 1;
+    // Whirlpool refuses a swap whose clock is behind the pool's last update (bytes 261..269), and
+    // the pool is read after the GoonFi oracle the fixture's timestamp comes from.
+    clock.unix_timestamp = (fixture.unix_timestamp + 1).max(u64_at(pool, 261) as i64);
     svm.set_sysvar(&clock);
 
     let pool_account = Account {

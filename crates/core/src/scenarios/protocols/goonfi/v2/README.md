@@ -54,7 +54,7 @@ price_x1e6 = human_price × 10^6
 | PriceOracle | oracle publisher | 32   | 0      | `bid_price_x1e6`         | u64      | `goonfi-price`          |
 | PriceOracle | oracle publisher | 32   | 8      | `ask_price_x1e6`         | u64      | `goonfi-price`          |
 | PriceOracle | oracle publisher | 32   | 16     | last update slot         | u32      | keep-alive              |
-| PriceOracle | oracle publisher | 32   | 20     | decay multiplier         | u32      | read only               |
+| PriceOracle | oracle publisher | 32   | 20     | size-penalty multiplier (millionths) | u32 | keep-alive       |
 | PriceOracle | oracle publisher | 32   | 24     | publish timestamp (ms)   | u64      | read only, not consulted |
 | TokenAccount | token program   | 165  | 64     | `amount`                 | u64      | `goonfi-vault-balance`  |
 
@@ -93,7 +93,9 @@ datasource before its bytes are changed.
 On mainnet GoonFi's maker republishes each market's quote every slot or few. Nobody runs it against a
 surfnet, so while a scenario with a GoonFi override is registered Surfpool republishes the oracle
 every slot ([keep-alive](../../../README.md#keep-alive)): it stamps the update slot (byte 16) one slot
-back, so the quote stays one slot old and every swap gets the best fill. The price stays as set. There is nothing to schedule:
+back, so the quote stays one slot old and every swap gets the best fill, and it publishes the
+size-penalty multiplier (byte 20) at 1x, where the maker rests it. The price stays as set. There is
+nothing to schedule:
 
 - `goonfi-price` keeps the oracle it writes current.
 - `goonfi-reference-band`, `goonfi-size-impact` and `goonfi-vault-balance` keep the oracle in their
@@ -156,6 +158,12 @@ with `0xd`. Measured on the featured markets, compared with a 100 USDC trade:
 | 1,000 USDC   | -0.4 bp    | -12 bp      | -1.2 bp    |
 | 10,000 USDC  | -11 bp     | -65 bp      | -12 bp     |
 | 100,000 USDC | -24 bp     | -155 bp     | vault too small |
+
+The maker scales every size penalty by a multiplier it publishes with each quote (oracle byte 20, in
+millionths: `1000000` is 1x). It rests at 1x and the maker raises it for a few slots at a time; the
+featured markets read 5x, 10x and 50x in December 2026. GoonFi refuses a fill whose scaled penalty is
+more than 5% of the price with `0x26`. Keep-alive publishes the multiplier at 1x, so a market a
+scenario keeps alive charges the penalties stored in it: keep those below `50000`.
 
 ## Scenario ideas
 
@@ -244,6 +252,7 @@ base vault moves a buy's output slightly before it blocks it.
 | `Custom(36)` (`0x24`) when a later scenario reloads the oracle | An earlier scenario's band is still set; apply `goonfi-reference-band` again |
 | `Custom(21)` (`0x15`)                                      | Nothing republishes that oracle: override the price, or set `oracle` on the market and vault overrides |
 | `Custom(38)` (`0x26`) on an ageing quote                   | A decayed fill fell about 5% below the fresh quote; set `oracle` as for `0x15` |
+| `Custom(38)` (`0x26`) on a fresh quote                     | The scaled size penalty is over 5% of the price: keep penalties below `50000`, and set `oracle` so keep-alive rests the multiplier at 1x |
 | `Custom(1)` (`0x1`) after lowering a vault                 | The token program refused the transfer: the payout vault holds less than the output |
 | `Custom(9)` (`0x9`)                                        | A zero bid or ask; set both prices above 0                           |
 | `Custom(13)` (`0xd`) on one direction after `goonfi-size-impact` | All ten penalties of that direction are 0; set at least one above 0 |

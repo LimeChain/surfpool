@@ -12,7 +12,7 @@ tags:
 keep_alive:
   - template: goonfi-quote-publication
     address: { type: input, value: oracle }
-    values: { last_update_slot: $slot-1 }
+    values: { last_update_slot: $slot-1, penalty_multiplier: 1000000 }
 
 templates:
   - id: goonfi-vault-balance

@@ -12,7 +12,7 @@ tags:
 keep_alive:
   - template: goonfi-quote-publication
     address: { type: input, value: oracle }
-    values: { last_update_slot: $slot-1 }
+    values: { last_update_slot: $slot-1, penalty_multiplier: 1000000 }
 
 llm_context: |
   FINDING THE MARKET WHEN THE USER NAMES A PAIR OR STUDIO DOES NOT LIST IT:
@@ -231,6 +231,8 @@ templates:
       - 0 removes a point and the curve interpolates across it. When all ten penalties of a
         direction are 0, every swap in that direction rejects with custom error 0xd (13).
       - Penalties do not have to increase with size.
+      - Keep every penalty below 50000 (5%). GoonFi refuses a fill more than 5% below its quote
+        with custom error 0x26 (38), so a trade whose penalty reaches 50000 rejects.
       - The penalty does not move the oracle quote, so the reference band is unaffected.
 
       SET THE ORACLE INPUT. Put the market's oracle (market bytes 208..240) in `oracle`. While the
