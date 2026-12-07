@@ -213,7 +213,9 @@ pub struct CallSurfnetRpcParams {
         A list of all the RPC methods available can be found at str:///rpc_endpoints"
     )]
     pub method: String,
-    #[schemars(description = "The parameters to pass to the RPC method")]
+    #[schemars(
+        description = "The parameters to pass to the RPC method. Wrap every value at every depth by its type: a string as {\"String\":\"...\"}, a whole number as {\"Number\":5}, a boolean as {\"Bool\":true}, a list as {\"Array\":[...]} and an object as {\"Object\":{\"key\":<wrapped value>}}; object keys stay plain. Example for getProgramAccounts with a filter: [{\"String\":\"<program id>\"},{\"Object\":{\"encoding\":{\"String\":\"base64\"},\"filters\":{\"Array\":[{\"Object\":{\"memcmp\":{\"Object\":{\"offset\":{\"Number\":0},\"bytes\":{\"String\":\"<base58>\"}}}}}]}}}]"
+    )]
     pub params: Vec<JsonValue>,
 }
 
@@ -614,7 +616,7 @@ impl Surfpool {
     /// Sets token balances for multiple accounts in your local Solana network (surfnet).
     /// This method is exposed as a tool and can be invoked remotely.
     #[tool(
-        description = "Sets token balances for one or more accounts on a local Solana network. Supports both SOL and SPL tokens."
+        description = "Sets token balances for one or more accounts on a local Solana network. Supports SOL and SPL tokens. If token_amount is omitted, the default is 100,000 tokens (100,000 SOL for SOL)."
     )]
     async fn set_token_accounts(
         &self,
@@ -660,7 +662,7 @@ impl Surfpool {
     /// Starts a new local Solana network and sets token balances on it.
     /// This is a convenience method that combines `start_surfnet` and `set_token_accounts`.
     #[tool(
-        description = "Starts a new local Solana network and sets token balances for one or more accounts. This combines `start_surfnet` and `set_token_accounts`."
+        description = "Starts a new local Solana network and sets token balances for one or more accounts. This combines `start_surfnet` and `set_token_accounts`; omitted token_amount defaults to 100,000 tokens (100,000 SOL for SOL)."
     )]
     async fn start_surfnet_with_token_accounts(
         &self,

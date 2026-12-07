@@ -11,7 +11,9 @@ use std::{
 };
 
 use agave_feature_set::FeatureSet;
-use anchor_lang_idl::types::{IdlDefinedFields, IdlGenericArg, IdlType, IdlTypeDef, IdlTypeDefTy};
+use anchor_lang_idl::types::{
+    IdlAccount, IdlDefinedFields, IdlGenericArg, IdlType, IdlTypeDef, IdlTypeDefTy,
+};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use chrono::Utc;
 use convert_case::Casing;
@@ -86,10 +88,7 @@ use txtx_addon_kit::{
     types::types::{AddonJsonConverter, Value},
 };
 use txtx_addon_network_svm::codec::idl::borsh_encode_value_to_idl_type;
-use txtx_addon_network_svm_types::idl::{
-    parse_bytes_to_value_with_expected_idl_type_def_ty,
-    parse_bytes_to_value_with_expected_idl_type_def_ty_with_leftover_bytes,
-};
+use txtx_addon_network_svm_types::idl::parse_bytes_to_value_with_expected_idl_type_def_ty_with_leftover_bytes;
 use uuid::Uuid;
 
 use super::{
@@ -187,6 +186,80 @@ impl AccountUpdatePolicy {
         match source {
             AccountSource::Database | AccountSource::Remote => Some(Self::HydrateIfAbsent),
             AccountSource::Svm | AccountSource::Generated => None,
+        }
+    }
+}
+
+/// Decodes `body` as `account_type`'s IDL-declared shape, returning the leftover bytes.
+fn decode_account_body<'a>(
+    account_type: &IdlTypeDef,
+    idl_types: &Vec<IdlTypeDef>,
+    body: &'a [u8],
+) -> Result<(Value, &'a [u8]), String> {
+    let empty_generics = vec![];
+    let generics = if account_type.generics.is_empty() {
+        &empty_generics
+    } else {
+        &account_type.generics
+    };
+    parse_bytes_to_value_with_expected_idl_type_def_ty_with_leftover_bytes(
+        body,
+        &account_type.ty,
+        idl_types,
+        &vec![],
+        generics,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// The longest matching discriminator wins. A type with an empty discriminator matches only
+/// when its body fills the account exactly.
+fn resolve_idl_account_for_data<'a>(idl: &'a Idl, data: &[u8]) -> Result<&'a IdlAccount, String> {
+    let (discriminated, undiscriminated): (Vec<&IdlAccount>, Vec<&IdlAccount>) = idl
+        .accounts
+        .iter()
+        .partition(|account| !account.discriminator.is_empty());
+
+    let mut candidates: Vec<&IdlAccount> = discriminated
+        .into_iter()
+        .filter(|account| data.starts_with(&account.discriminator))
+        .collect();
+    if candidates.is_empty() {
+        candidates = undiscriminated
+            .into_iter()
+            .filter(|account| {
+                idl.types
+                    .iter()
+                    .find(|t| t.name == account.name)
+                    .is_some_and(|account_type| {
+                        decode_account_body(account_type, &idl.types, data)
+                            .is_ok_and(|(_, leftover)| leftover.is_empty())
+                    })
+            })
+            .collect();
+    }
+
+    let Some(max_len) = candidates.iter().map(|a| a.discriminator.len()).max() else {
+        return Err(
+            "it matches no account type declared by the owner program's IDL, by discriminator or, for types without one, by exact size"
+                .to_string(),
+        );
+    };
+    let winners: Vec<&IdlAccount> = candidates
+        .into_iter()
+        .filter(|account| account.discriminator.len() == max_len)
+        .collect();
+
+    match winners.as_slice() {
+        [only] => Ok(only),
+        _ => {
+            let names: Vec<&str> = winners.iter().map(|a| a.name.as_str()).collect();
+            Err(format!(
+                "its bytes match {} account types declared by the owner program's IDL ({}), \
+                 so the type is ambiguous",
+                winners.len(),
+                names.join(", "),
+            ))
         }
     }
 }
@@ -518,6 +591,8 @@ pub struct SurfnetSvm {
     /// Keeping this next to `transactions` lets readers atomically distinguish a genuinely
     /// unknown signature from one that is waiting in the runloop queue.
     pending_transaction_signatures: HashMap<Signature, usize>,
+    /// Sum of the counts in `pending_transaction_signatures`.
+    pending_transaction_count: usize,
     pub jito_bundles: Box<dyn Storage<String, Vec<String>>>,
     pub transactions_queued_for_confirmation: VecDeque<(
         VersionedTransaction,
@@ -786,6 +861,21 @@ impl SurfnetSvm {
             .pending_transaction_signatures
             .entry(signature)
             .or_default() += 1;
+        self.pending_transaction_count += 1;
+    }
+
+    /// Marks `signature` pending and returns `true`, unless `max_pending`
+    /// transactions are already queued or executing.
+    pub(crate) fn try_mark_transaction_pending(
+        &mut self,
+        signature: Signature,
+        max_pending: usize,
+    ) -> bool {
+        if self.pending_transaction_count >= max_pending {
+            return false;
+        }
+        self.mark_transaction_pending(signature);
+        true
     }
 
     pub(crate) fn mark_transaction_complete(&mut self, signature: &Signature) {
@@ -794,6 +884,7 @@ impl SurfnetSvm {
         };
 
         *pending_count -= 1;
+        self.pending_transaction_count -= 1;
         if *pending_count == 0 {
             self.pending_transaction_signatures.remove(signature);
         }
@@ -873,6 +964,7 @@ impl SurfnetSvm {
             transactions: OverlayStorage::wrap(self.transactions.clone_box()),
             // Profiling sandboxes do not consume the live transaction command queue.
             pending_transaction_signatures: HashMap::new(),
+            pending_transaction_count: 0,
             jito_bundles: OverlayStorage::wrap(self.jito_bundles.clone_box()),
             profile_tag_map: OverlayStorage::wrap(self.profile_tag_map.clone_box()),
             simulated_transaction_profiles: OverlayStorage::wrap(
@@ -1349,6 +1441,7 @@ impl SurfnetSvm {
             blocks: blocks_db,
             transactions: transactions_db,
             pending_transaction_signatures: HashMap::new(),
+            pending_transaction_count: 0,
             jito_bundles: jito_bundles_db,
             perf_samples: VecDeque::new(),
             transactions_processed,
@@ -3265,29 +3358,6 @@ impl SurfnetSvm {
         let total_transactions = self.latest_epoch_info.transaction_count.unwrap_or(0);
         self.latest_epoch_info.transaction_count = Some(total_transactions + num_transactions);
 
-        // Emit `slotsUpdatesNotification` events for the lifecycle transition
-        // we just completed:
-        //   * `Frozen`     – the slot that was just closed (`slot`) is now
-        //                    immutable; surface its execution stats.
-        // Surfpool's execution model has no gossip layer, so the
-        // `FirstShredReceived` / `Completed` / `Dead` variants documented by
-        // Solana are intentionally not produced here.
-        // Surfpool executes transactions sequentially in a single entry per
-        // block, unlike real Solana where a block can contain multiple entries
-        // (parallel execution batches). As a result `max_transactions_per_entry`
-        // equals the total transaction count for the slot.
-        const SURFPOOL_ENTRIES_PER_BLOCK: u64 = 1;
-        self.notify_slots_updates_subscribers(SlotUpdate::Frozen {
-            slot,
-            timestamp: slots_update_ts,
-            stats: SlotTransactionStats {
-                num_transaction_entries: SURFPOOL_ENTRIES_PER_BLOCK,
-                num_successful_transactions,
-                num_failed_transactions,
-                max_transactions_per_entry: num_transactions,
-            },
-        });
-
         // Agave writes SlotHistory and RecentBlockhashes as it freezes a block. Yellowstone
         // publishes a block only once it has seen them, along with the slot's Clock and SlotHashes.
         let mut slot_history = self.inner.get_sysvar::<SlotHistory>();
@@ -3317,6 +3387,31 @@ impl SurfnetSvm {
         self.geyser_events_tx
             .send(GeyserEvent::NotifyEntry(entry_info))
             .ok();
+
+        // The slot's last shred follows its last entry: a leader hands Geyser each entry before
+        // it shreds it. Completed carries no parent, as in Agave. Clients that send to the
+        // leader's TPU follow the leader schedule with this status. Agave announces
+        // `FirstShredReceived` only for shreds that arrive from other nodes, never for a slot the
+        // node leads itself, and Surfpool leads every slot. It never abandons one either, so
+        // `Dead` is not produced.
+        self.emit_slot_status(slot, None, GeyserSlotStatus::Completed, slots_update_ts);
+
+        // The slot is now immutable; surface its execution stats to `slotsUpdatesSubscribe`.
+        // Surfpool executes transactions sequentially in a single entry per
+        // block, unlike real Solana where a block can contain multiple entries
+        // (parallel execution batches). As a result `max_transactions_per_entry`
+        // equals the total transaction count for the slot.
+        const SURFPOOL_ENTRIES_PER_BLOCK: u64 = 1;
+        self.notify_slots_updates_subscribers(SlotUpdate::Frozen {
+            slot,
+            timestamp: slots_update_ts,
+            stats: SlotTransactionStats {
+                num_transaction_entries: SURFPOOL_ENTRIES_PER_BLOCK,
+                num_successful_transactions,
+                num_failed_transactions,
+                max_transactions_per_entry: num_transactions,
+            },
+        });
 
         // Notify geyser plugins of block metadata
         let block_metadata = GeyserBlockMetadata {
@@ -3530,15 +3625,19 @@ impl SurfnetSvm {
 
             // Joins keep-alive only once its write succeeds: a failed override leaves the account as
             // if no scenario had touched it.
+            let keep_alive_off = override_instance.turns_keep_alive_off();
             let mut keep_alive_source = None;
             if scheduled
-                && let Some(template) = template_registry().get(&override_instance.template_id)
-                && !template.keep_alive.is_empty()
+                && (keep_alive_off
+                    || template_registry()
+                        .get(&override_instance.template_id)
+                        .is_some_and(|template| !template.keep_alive.is_empty()))
             {
                 keep_alive_source = Some(KeepAliveSource {
-                    template: template.id.clone(),
+                    template: override_instance.template_id.clone(),
                     address: account_pubkey,
                     values: override_instance.values.clone(),
+                    off: keep_alive_off,
                 });
             }
 
@@ -3851,14 +3950,12 @@ impl SurfnetSvm {
                 // Get account data
                 let account_data = account.data();
 
-                // Check if account data is valid (has at least discriminator)
-                if account_data.len() < 8 {
+                // Check the account holds data to decode
+                if account_data.is_empty() {
                     warn!(
-                        "Account {} has insufficient data ({} bytes) for override {}. \
-                        Enable fetchBeforeUse: true to fetch account data from mainnet first.",
-                        account_pubkey,
-                        account_data.len(),
-                        override_instance.id
+                        "Account {} has no data for override {}. Enable fetchBeforeUse: true \
+                        to fetch account data from mainnet first.",
+                        account_pubkey, override_instance.id
                     );
                     continue;
                 }
@@ -3873,8 +3970,7 @@ impl SurfnetSvm {
                     Ok(data) => data,
                     Err(e) => {
                         warn!(
-                            "Failed to forge account data for {} (override {}): {}. \
-                            If the account doesn't exist locally, enable fetchBeforeUse: true.",
+                            "Failed to forge account data for {} (override {}): {}",
                             account_pubkey, override_instance.id, e
                         );
                         continue;
@@ -3919,6 +4015,12 @@ impl SurfnetSvm {
     /// Adds the accounts that `touched` makes keep-alive imports rewrite.
     fn enroll_keep_alive(&mut self, touched: Vec<KeepAliveSource>) {
         for source in touched {
+            if source.off {
+                self.keep_alive_bindings
+                    .retain(|binding| binding.address != source.address);
+                info!("Keep-alive stops rewriting {}", source.address);
+                continue;
+            }
             let Some(template) = template_registry().get(&source.template) else {
                 continue;
             };
@@ -4046,13 +4148,11 @@ impl SurfnetSvm {
     /// Forges account data by applying overrides to existing account data
     ///
     /// This function:
-    /// 1. Validates account data size (must be at least 8 bytes for discriminator)
-    /// 2. Splits discriminator and serialized data
-    /// 3. Finds the account type in the IDL using the discriminator
-    /// 4. Deserializes the account data
-    /// 5. Applies field overrides using dot notation
-    /// 6. Re-serializes the modified data
-    /// 7. Reconstructs the account data with the original discriminator
+    /// 1. Resolves the account type, then splits its discriminator off the serialized data
+    /// 2. Deserializes the account data
+    /// 3. Applies field overrides using dot notation
+    /// 4. Re-serializes the modified data
+    /// 5. Reconstructs the account data with the original discriminator
     ///
     /// # Arguments
     /// * `account_pubkey` - The account address (for error messages)
@@ -4069,30 +4169,13 @@ impl SurfnetSvm {
         idl: &Idl,
         overrides: &HashMap<String, serde_json::Value>,
     ) -> SurfpoolResult<Vec<u8>> {
-        // Validate account data size
-        if account_data.len() < 8 {
-            return Err(SurfpoolError::invalid_account_data(
-                account_pubkey,
-                "Account data too small to be an Anchor account (need at least 8 bytes for discriminator)",
-                Some("Data length too small"),
-            ));
-        }
-
-        // Split discriminator and data
-        let discriminator = &account_data[..8];
-        let serialized_data = &account_data[8..];
-
-        // Find the account type using the discriminator
-        let account_def = idl
-            .accounts
-            .iter()
-            .find(|acc| acc.discriminator.eq(discriminator))
-            .ok_or_else(|| {
-                SurfpoolError::internal(format!(
-                    "Account with discriminator '{:?}' not found in IDL",
-                    discriminator
-                ))
-            })?;
+        // Find the account type, then split its discriminator off the data
+        let account_def = resolve_idl_account_for_data(idl, account_data).map_err(|reason| {
+            SurfpoolError::internal(format!("Account {account_pubkey}: {reason}"))
+        })?;
+        let prefix_len = account_def.discriminator.len();
+        let discriminator = &account_data[..prefix_len];
+        let serialized_data = &account_data[prefix_len..];
 
         let encoded =
             Self::get_forged_idl_type_data(serialized_data, idl, &account_def.name, overrides)?;
@@ -4116,25 +4199,10 @@ impl SurfnetSvm {
                 SurfpoolError::internal(format!("Type definition '{}' not found in IDL", type_name))
             })?;
 
-        // Set up generics for parsing
-        let empty_vec = vec![];
-        let idl_type_def_generics = idl
-            .types
-            .iter()
-            .find(|t| t.name == account_type.name)
-            .map(|t| &t.generics);
-
         // Deserialize the account data using proper Borsh deserialization
         // Use the version that returns leftover bytes to preserve any trailing padding
         let (mut parsed_value, leftover_bytes) =
-            parse_bytes_to_value_with_expected_idl_type_def_ty_with_leftover_bytes(
-                serialized_data,
-                &account_type.ty,
-                &idl.types,
-                &vec![],
-                idl_type_def_generics.unwrap_or(&empty_vec),
-            )
-            .map_err(|e| {
+            decode_account_body(account_type, &idl.types, serialized_data).map_err(|e| {
                 SurfpoolError::deserialize_error(
                     "account data",
                     format!("Failed to deserialize account data using Borsh: {}", e),
@@ -4705,6 +4773,7 @@ impl SurfnetSvm {
                 Some(SlotUpdate::OptimisticConfirmation { slot, timestamp })
             }
             GeyserSlotStatus::Rooted => Some(SlotUpdate::Root { slot, timestamp }),
+            GeyserSlotStatus::Completed => Some(SlotUpdate::Completed { slot, timestamp }),
         };
         self.geyser_events_tx
             .send(GeyserEvent::UpdateSlotStatus {
@@ -5164,33 +5233,18 @@ impl SurfnetSvm {
                 // with the most recent one, to see if the account data can be parsed to the IDL type
                 for idl in &ordered_available_idls {
                     // If we have a valid IDL, use it to parse the account data
-                    let discriminator = &data[..8];
-                    if let Some(matching_account) = idl
-                        .accounts
-                        .iter()
-                        .find(|a| a.discriminator.eq(&discriminator))
-                    {
+                    if let Ok(matching_account) = resolve_idl_account_for_data(idl, data) {
                         // If we found a matching account, we can look up the type to parse the account
                         if let Some(account_type) =
                             idl.types.iter().find(|t| t.name == matching_account.name)
                         {
-                            let empty_vec = vec![];
-                            let idl_type_def_generics = idl
-                                .types
-                                .iter()
-                                .find(|t| t.name == account_type.name)
-                                .map(|t| &t.generics);
-
                             // If we found a matching account type, we can use it to parse the account data
-                            let rest = data[8..].as_ref();
-                            if let Ok(parsed_value) =
-                                parse_bytes_to_value_with_expected_idl_type_def_ty(
-                                    rest,
-                                    &account_type.ty,
-                                    &idl.types,
-                                    &vec![],
-                                    idl_type_def_generics.unwrap_or(&empty_vec),
-                                )
+                            let rest = &data[matching_account.discriminator.len()..];
+                            // Zero-filled tail is allocated-but-unused space; any other leftover means the wrong type.
+                            if let Some((parsed_value, _)) =
+                                decode_account_body(account_type, &idl.types, rest)
+                                    .ok()
+                                    .filter(|(_, leftover)| leftover.iter().all(|b| *b == 0))
                             {
                                 return UiAccount {
                                     lamports: account.lamports(),
@@ -5702,6 +5756,188 @@ mod tests {
         assert_eq!(&patched[64..72], &42u64.to_le_bytes());
         assert_eq!(&patched[..64], &account.data[..64]);
         assert_eq!(&patched[72..], &account.data[72..]);
+    }
+
+    fn undiscriminated_idl(bodies: &[(&str, &str)]) -> Idl {
+        let accounts: Vec<String> = bodies
+            .iter()
+            .map(|(name, _)| format!(r#"{{"name":"{name}","discriminator":[]}}"#))
+            .collect();
+        let types: Vec<String> = bodies
+            .iter()
+            .map(|(name, fields)| {
+                format!(r#"{{"name":"{name}","type":{{"kind":"struct","fields":[{fields}]}}}}"#)
+            })
+            .collect();
+
+        serde_json::from_str(&format!(
+            r#"{{
+                "address": "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
+                "metadata": {{"name": "undiscriminated", "version": "0.1.0", "spec": "0.1.0"}},
+                "instructions": [],
+                "accounts": [{}],
+                "types": [{}]
+            }}"#,
+            accounts.join(","),
+            types.join(",")
+        ))
+        .expect("synthetic IDL")
+    }
+
+    const TWO_U64: &str = r#"{"name":"first","type":"u64"},{"name":"second","type":"u64"}"#;
+    const THREE_U64: &str = r#"{"name":"alpha","type":"u64"},{"name":"beta","type":"u64"},{"name":"gamma","type":"u64"}"#;
+
+    #[test]
+    fn forge_tells_undiscriminated_accounts_apart_by_exact_fill() {
+        let idl = undiscriminated_idl(&[("Small", TWO_U64), ("Large", THREE_U64)]);
+        let (svm, _events_rx, _geyser_rx) = SurfnetSvm::default();
+        let pubkey = Pubkey::new_unique();
+
+        let small: Vec<u8> = [7u64, 8].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let forged = svm
+            .get_forged_account_data(
+                &pubkey,
+                &small,
+                &idl,
+                &HashMap::from([("second".to_string(), serde_json::json!(99u64))]),
+            )
+            .expect("16 bytes must resolve to Small");
+        assert_eq!(forged.len(), small.len());
+        assert_eq!(&forged[..8], &small[..8]);
+        assert_eq!(&forged[8..16], &99u64.to_le_bytes());
+
+        let large: Vec<u8> = [1u64, 2, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let forged = svm
+            .get_forged_account_data(
+                &pubkey,
+                &large,
+                &idl,
+                &HashMap::from([("gamma".to_string(), serde_json::json!(55u64))]),
+            )
+            .expect("24 bytes must resolve to Large");
+        assert_eq!(forged.len(), large.len());
+        assert_eq!(&forged[..16], &large[..16]);
+        assert_eq!(&forged[16..24], &55u64.to_le_bytes());
+
+        let mut trailing = small.clone();
+        trailing.extend_from_slice(&[9, 9, 9]);
+        svm.get_forged_account_data(&pubkey, &trailing, &idl, &HashMap::new())
+            .expect_err("19 bytes fill neither Small nor Large exactly");
+    }
+
+    #[test]
+    fn forge_refuses_undiscriminated_accounts_that_share_a_size() {
+        let idl = undiscriminated_idl(&[("Left", TWO_U64), ("Right", TWO_U64)]);
+        let (svm, _events_rx, _geyser_rx) = SurfnetSvm::default();
+
+        let data: Vec<u8> = [7u64, 8].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let error = svm
+            .get_forged_account_data(
+                &Pubkey::new_unique(),
+                &data,
+                &idl,
+                &HashMap::from([("second".to_string(), serde_json::json!(99u64))]),
+            )
+            .expect_err("two 16-byte types cannot be told apart");
+        assert!(
+            error.to_string().contains("ambiguous"),
+            "the error should name the ambiguity, got: {error}"
+        );
+    }
+
+    #[test]
+    fn forge_prefers_the_longer_discriminator_over_an_empty_one() {
+        let idl: Idl = serde_json::from_str(
+            r#"{
+                "address": "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
+                "metadata": {"name": "mixed", "version": "0.1.0", "spec": "0.1.0"},
+                "instructions": [],
+                "accounts": [
+                    {"name": "Loose", "discriminator": []},
+                    {"name": "Tight", "discriminator": [1, 2, 3, 4, 5, 6, 7, 8]}
+                ],
+                "types": [
+                    {"name": "Loose", "type": {"kind": "struct", "fields": [{"name": "a", "type": "u64"}]}},
+                    {"name": "Tight", "type": {"kind": "struct", "fields": [{"name": "b", "type": "u64"}]}}
+                ]
+            }"#,
+        )
+        .expect("synthetic IDL");
+
+        let (svm, _events_rx, _geyser_rx) = SurfnetSvm::default();
+        let mut data: Vec<u8> = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        data.extend_from_slice(&9u64.to_le_bytes());
+
+        let forged = svm
+            .get_forged_account_data(
+                &Pubkey::new_unique(),
+                &data,
+                &idl,
+                &HashMap::from([("b".to_string(), serde_json::json!(4u64))]),
+            )
+            .expect("the 8-byte discriminator must win over the empty one");
+        assert_eq!(
+            &forged[..8],
+            &data[..8],
+            "Tight's discriminator must be preserved"
+        );
+        assert_eq!(
+            &forged[8..16],
+            &4u64.to_le_bytes(),
+            "b was overridden as Tight's field, not Loose's"
+        );
+    }
+
+    #[test]
+    fn forge_round_trips_a_synthetic_amm_info() {
+        let registry = crate::scenarios::TemplateRegistry::new();
+        let idl = registry.get("raydium-amm-fees").expect("template").idl();
+        let (svm, _events_rx, _geyser_rx) = SurfnetSvm::default();
+
+        // status 6 (swap only) and a 25/10000 swap fee, at the offsets state.rs declares.
+        let mut data = vec![0u8; 752];
+        data[..8].copy_from_slice(&6u64.to_le_bytes());
+        data[176..184].copy_from_slice(&25u64.to_le_bytes());
+        data[184..192].copy_from_slice(&10_000u64.to_le_bytes());
+
+        let untouched = svm
+            .get_forged_account_data(&Pubkey::new_unique(), &data, idl, &HashMap::new())
+            .expect("a 752-byte account must resolve to AmmInfo");
+        assert_eq!(untouched, data, "a no-op forge must not move a byte");
+
+        let forged = svm
+            .get_forged_account_data(
+                &Pubkey::new_unique(),
+                &data,
+                idl,
+                &HashMap::from([(
+                    "fees.swap_fee_numerator".to_string(),
+                    serde_json::json!(100u64),
+                )]),
+            )
+            .expect("fee override on AmmInfo");
+        let changed: Vec<usize> = (0..data.len()).filter(|i| forged[*i] != data[*i]).collect();
+        assert_eq!(
+            changed,
+            vec![176],
+            "only swap_fee_numerator's low byte changes when 25 becomes 100"
+        );
+
+        data[..8].copy_from_slice(&0u64.to_le_bytes());
+        let forged = svm
+            .get_forged_account_data(
+                &Pubkey::new_unique(),
+                &data,
+                idl,
+                &HashMap::from([("status".to_string(), serde_json::json!(1u64))]),
+            )
+            .expect("a zero-status pool must still resolve to AmmInfo");
+        let changed: Vec<usize> = (0..data.len()).filter(|i| forged[*i] != data[*i]).collect();
+        assert_eq!(
+            changed,
+            vec![0],
+            "status must be read at offset 0, not after a discriminator"
+        );
     }
 
     /// A 165-byte SPL token account of `mint` (state = Initialized), which sends `get_account`
@@ -7915,9 +8151,16 @@ mod tests {
     /// block it lands on is built on the last block, the skipped slots hold none, heights stay
     /// consecutive, and every block is rooted once and in order, the ones before the jump too.
     /// Two travels with no block between skip as one.
-    #[test]
-    fn time_travel_skips_the_slots_it_jumps() {
-        let (mut svm, _events_rx, geyser_rx) = SurfnetSvm::default();
+    #[test_case(false; "tower_bft")]
+    #[test_case(true; "alpenglow")]
+    fn time_travel_skips_the_slots_it_jumps(alpenglow: bool) {
+        let features = if alpenglow {
+            SvmFeatureConfig::new().enable(agave_feature_set::alpenglow::id())
+        } else {
+            SvmFeatureConfig::new().disable(agave_feature_set::alpenglow::id())
+        };
+        let (mut svm, _events_rx, geyser_rx) =
+            TestType::no_db().initialize_svm_with_features(features);
         let finalized_blocks = svm.subscribe_for_block_updates(
             CommitmentLevel::Finalized,
             None,
@@ -7941,6 +8184,12 @@ mod tests {
             [(landing, svm.latest_blockhash()), slot_hashes[1]]
         );
         assert_eq!(slot_hashes[1].0, last_block);
+        if alpenglow {
+            assert_eq!(
+                svm.slot_for_commitment(&CommitmentConfig::finalized()),
+                last_block
+            );
+        }
         for _ in 0..=svm.finalization_slot_threshold() {
             svm.confirm_current_block().unwrap();
         }
@@ -7963,9 +8212,9 @@ mod tests {
         let produced: Vec<Slot> = blocks.iter().map(|block| block.slot).collect();
         assert_eq!(roots, produced[..roots.len()]);
         assert!(roots.contains(&last_block) && roots.contains(&landing));
-        // Around the jump, Geyser hears each block's entry, then its metadata, Processed and
-        // Confirmed; the landing announced on the last block before content can reach it; each
-        // block rooted once, with its parent; and nothing for a skipped slot.
+        // Around the jump, Geyser hears each block's entry, then Completed, its metadata,
+        // Processed and Confirmed; the landing announced on the last block before content can
+        // reach it; each block rooted once, with its parent; and nothing for a skipped slot.
         let lifecycle: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
@@ -7983,23 +8232,35 @@ mod tests {
             .filter(|(slot, ..)| (last_block..=landing).contains(slot))
             .collect();
         let (last, before) = (last_block, last_block - 1);
-        let expected = [
+        let mut expected = vec![
             (last, "CreatedBank", Some(before)),
             (last, "Entry", None),
+            (last, "Completed", None),
             (last, "BlockMeta", None),
             (last, "Processed", Some(before)),
             (last, "Confirmed", None),
+        ];
+        if alpenglow {
+            expected.push((last, "Rooted", Some(before)));
+        }
+        expected.extend([
             (last + 1, "CreatedBank", Some(last)),
             (last + 50, "CreatedBank", Some(last)),
             (landing, "CreatedBank", Some(last)),
             (landing, "Entry", None),
+            (landing, "Completed", None),
             (landing, "BlockMeta", None),
             (landing, "Processed", Some(last)),
             (landing, "Confirmed", None),
-            (last, "Rooted", Some(before)),
-            (landing, "Rooted", Some(last)),
-        ]
-        .map(|(slot, status, parent)| (slot, status.to_string(), parent));
+        ]);
+        if !alpenglow {
+            expected.push((last, "Rooted", Some(before)));
+        }
+        expected.push((landing, "Rooted", Some(last)));
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(slot, status, parent)| (slot, status.to_string(), parent))
+            .collect();
         assert_eq!(lifecycle, expected);
         let finalized: Vec<Slot> = finalized_blocks
             .try_iter()
@@ -9747,5 +10008,51 @@ mod tests {
             .try_recv()
             .expect("the override must notify the account's subscribers");
         assert_eq!(update.data.decode(), Some(account.data));
+    }
+
+    #[tokio::test]
+    async fn an_empty_keep_alive_list_stops_keep_alive_on_the_account_it_writes() {
+        let (mut svm, _simnet_events_rx, _geyser_events_rx) = SurfnetSvm::default();
+        let (account_pubkey, instance) = scheduled_override_fixture(&mut svm);
+        let other = Pubkey::new_unique();
+        for address in [account_pubkey, other] {
+            svm.keep_alive_bindings.insert(KeepAliveBinding {
+                template: "an-earlier-override".to_string(),
+                import: 0,
+                address,
+            });
+        }
+        let mut play = async |slot: u64, keep_alive: serde_json::Value, values| {
+            let mut instance = instance.clone().with_values(values);
+            instance.keep_alive = Some(keep_alive);
+            svm.scheduled_overrides.store(slot, vec![instance]).unwrap();
+            svm.materialize_overrides_for_slot(&None, slot)
+                .await
+                .unwrap();
+            svm.keep_alive_bindings
+                .iter()
+                .map(|binding| binding.address)
+                .collect::<Vec<Pubkey>>()
+        };
+        let mut both = vec![account_pubkey, other];
+        both.sort();
+
+        let failed = HashMap::from([("nope".to_string(), serde_json::json!(1))]);
+        assert_eq!(play(500, serde_json::json!([]), failed).await, both);
+        for (slot, unsupported) in [
+            (501, serde_json::json!([{}])),
+            (502, serde_json::json!(false)),
+        ] {
+            assert_eq!(
+                play(slot, unsupported, instance.values.clone()).await,
+                both,
+                "a failed write and a value other than [] stop nothing"
+            );
+        }
+        assert_eq!(
+            play(503, serde_json::json!([]), instance.values.clone()).await,
+            vec![other],
+            "only the written account stops"
+        );
     }
 }
