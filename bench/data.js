@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796717635219,
+  "lastUpdate": 1796757513316,
   "repoUrl": "https://github.com/LimeChain/surfpool",
   "entries": {
     "surfpool throughput": [
@@ -539,6 +539,66 @@ window.BENCHMARK_DATA = {
             "name": "send_tx_no_profiling/tps_confirmed",
             "value": 2002.337017251039,
             "range": "1996.5..2012.0",
+            "unit": "tx/s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "aryansputta@gmail.com",
+            "name": "Aryan Putta",
+            "username": "aryanputta"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7a7c445c4e8b4bcfbeb5e8f56b5a5b84139085f2",
+          "message": "fix(mcp): stop Surfnet port scan on overflow (#920)",
+          "timestamp": "2026-12-08T13:24:18-05:00",
+          "tree_id": "746c480ed745650519239a1e399ce2686aa8d7cf",
+          "url": "https://github.com/LimeChain/surfpool/commit/7a7c445c4e8b4bcfbeb5e8f56b5a5b84139085f2"
+        },
+        "date": 1796757512950,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "gpa/rps",
+            "value": 155.1,
+            "range": "149.5..156.7",
+            "unit": "req/s"
+          },
+          {
+            "name": "reads/rps",
+            "value": 11611.3,
+            "range": "11565.1..11757.9",
+            "unit": "req/s"
+          },
+          {
+            "name": "send_tx_default/send_rate",
+            "value": 2039.1,
+            "range": "2020.8..2043.6",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_default/tps_confirmed",
+            "value": 1984.6107564907925,
+            "range": "1969.7..1999.6",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_no_profiling/send_rate",
+            "value": 2049.7,
+            "range": "2040.4..2108.1",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_no_profiling/tps_confirmed",
+            "value": 2003.4609301291057,
+            "range": "1990.5..2053.6",
             "unit": "tx/s"
           }
         ]
