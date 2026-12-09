@@ -1,0 +1,207 @@
+protocol: OnRe
+version: v1
+account_type: Offer
+idl_file_path: idl.json
+
+tags:
+  - rwa
+  - yield
+  - defi
+
+llm_context: |
+  OnRe, program onreuGhHHgVzMWSkj2oQDLDtvvGvoepBPkqyaubFcwe. It issues and redeems ONyc
+  (5Y8NV33Vv7WbnLfq3zBcKSdYPrk7g2KoiQoe7M2tcxp5, 9 decimals) against a stablecoin, at a price the
+  program computes from the Surfnet clock.
+
+  Set fetchBeforeUse: true on the first override of an account, so the account is pulled from
+  upstream. Leave it false on a later override of the same account: a fetch replaces the local
+  account, so the earlier override is lost.
+
+  SCALES: prices and NAV have 9 decimals (1000000000 = $1.00). APR and APY use 1000000 = 100%.
+  Fees are basis points (100 = 1%).
+
+templates:
+  - id: onre-offer
+    name: Override OnRe Offer
+    description: Override the price, fees and switches of an OnRe offer, found by stablecoin or by address
+    idl_account_name: Offer
+    properties:
+      - path: vectors.9.start_time
+        label: New vector start time
+        description: Unix seconds the vector takes effect. The offer prices from the vector with the latest start time that is not after the Surfnet clock.
+      - path: vectors.9.base_time
+        label: New vector base time
+        description: Unix seconds the price grows from. It must not be after the Surfnet clock.
+      - path: vectors.9.base_price
+        label: New vector base price
+        description: ONyc price at the base time, 9 decimals (1000000000 = $1.00).
+      - path: vectors.9.apr
+        label: New vector APR
+        description: Yearly growth of the price, compounded daily (1000000 = 100%). Zero holds the price at the base price.
+      - path: vectors.9.price_fix_duration
+        label: New vector price step
+        description: Seconds each price step lasts; the price of a step is the one at its end. Must not be zero. Live vectors use 86400.
+      - path: fee_basis_points
+        label: Approved mint fee
+        description: Basis points of the stablecoin a mint with an approval pays (100 = 1%).
+      - path: fee_basis_points_permissionless
+        label: Permissionless mint fee
+        description: Basis points of the stablecoin a permissionless mint or a swap buy pays (100 = 1%).
+      - path: needs_approval
+        label: Needs approval
+        description: 1 makes take_offer_v2 require a signed approval message, 0 does not.
+      - path: allow_permissionless
+        label: Allow permissionless
+        description: 1 allows permissionless mints and swap buys, 0 fails them with PermissionlessNotAllowed.
+      - path: disabled
+        label: Disabled
+        description: 1 fails every mint, quote and swap on this offer with OfferDisabled, 0 enables it.
+    address:
+      type: pubkey
+    llm_context: |
+      FIND AN OFFER: one offer exists per stablecoin. Call getProgramAccounts on the program with
+      filters dataSize 608 and memcmp of the stablecoin mint at offset 8. When the user names no
+      stablecoin, use the main offer: read the main_offer field of the state account
+      EL5qwcpKyc2FuQxjWmVLEwpcb4LXXwwWWjMYjf1yi3to with getAccountInfo, encoding "jsonParsed". An
+      offer address the user gives is used as is. Put the offer in the override's account as
+      {"pubkey":"<offer>"}, never in values.
+
+      PRICE: the offer prices from the vector with the greatest non-zero start_time that is not after
+      the clock. Never edit a live vector. Write a new one in slot 9, all five fields together:
+      - vectors.9.start_time and vectors.9.base_time: the Surfnet clock in seconds, from
+        getAccountInfo on SysvarC1ock11111111111111111111111111111111 with encoding "jsonParsed",
+        field result.value.data.parsed.info.unixTimestamp.
+      - vectors.9.base_price: the target price with 9 decimals.
+      - vectors.9.apr: 0 to hold that price, or the live vector's apr to keep the yield.
+      - vectors.9.price_fix_duration: 86400.
+      With a non-zero apr the first price is one step above base_price. For a move in percent, read
+      the current price from the nav field of BuPMet2URHuTVKSHpj32AjsXxHgdsqeA1i82dr1b4Mi5 and
+      scale it. One getMultipleAccounts call with encoding "jsonParsed" reads the state, that
+      account and the clock together.
+
+      Every offer has its own vectors. A price move for ONyc as a whole is one override per offer;
+      the main offer alone sets the NAV the program publishes.
+
+      EXAMPLE - "ONyc NAV drops to $0.90" with the Surfnet clock at 1796800000:
+      vectors.9.start_time: 1796800000
+      vectors.9.base_time: 1796800000
+      vectors.9.base_price: 900000000
+      vectors.9.apr: 0
+      vectors.9.price_fix_duration: 86400
+
+  - id: onre-state
+    name: Override OnRe State
+    description: Override the OnRe kill switch and mint caps
+    idl_account_name: State
+    properties:
+      - path: is_killed
+        label: Kill switch
+        description: true fails every mint, quote, swap and redemption request with KillSwitchActivated.
+      - path: max_supply
+        label: ONyc supply cap
+        description: Highest ONyc supply a mint may reach, in base units with 9 decimals. Zero is no cap.
+      - path: max_mint_amount
+        label: Mint cap per operation
+        description: Most ONyc one mint may create, in base units with 9 decimals. Zero is no cap.
+    address:
+      type: pubkey
+      value: EL5qwcpKyc2FuQxjWmVLEwpcb4LXXwwWWjMYjf1yi3to
+
+  - id: onre-market-stats
+    name: Override OnRe Market Stats
+    description: Override the NAV, APY, TVL and supply snapshot OnRe publishes for readers
+    idl_account_name: MarketStats
+    properties:
+      - path: nav
+        label: NAV
+        description: ONyc price in USD, 9 decimals (1000000000 = $1.00).
+      - path: apy
+        label: APY
+        description: Yearly yield (1000000 = 100%).
+      - path: tvl
+        label: TVL
+        description: Circulating supply times NAV, in USD with 9 decimals. With a vault target set, a sell prices against at most that share of it.
+      - path: circulating_supply
+        label: Circulating supply
+        description: ONyc in circulation, in base units with 9 decimals.
+      - path: nav_adjustment
+        label: NAV adjustment
+        description: Signed NAV change the active vector brought when it started, 9 decimals.
+      - path: last_updated_at
+        label: Last update time
+        description: Unix seconds of the snapshot. Readers age it against the Surfnet clock.
+      - path: last_updated_slot
+        label: Last update slot
+        description: Slot of the snapshot. Readers age it against the Surfnet slot.
+    address:
+      type: pubkey
+      value: BuPMet2URHuTVKSHpj32AjsXxHgdsqeA1i82dr1b4Mi5
+    llm_context: |
+      This account is a snapshot for readers. The program recomputes all of it from the main offer
+      on every mint, swap and refresh_market_stats, so a value written here lasts until the next
+      OnRe transaction. To move the price OnRe itself trades at, override the offer instead.
+
+      Write nav and tvl together: tvl = circulating_supply x nav / 1000000000.
+
+  - id: onre-redemption-offer
+    name: Override OnRe Redemption Offer
+    description: Override the fees, vault target and switch of an OnRe redemption offer, found by stablecoin or by address
+    idl_account_name: RedemptionOffer
+    properties:
+      - path: fee_basis_points_prop_amm_sell
+        label: Instant sell fee
+        description: Basis points of the ONyc an instant sell pays (100 = 1%).
+      - path: fee_basis_points
+        label: Redemption request fee
+        description: Basis points of the ONyc a fulfilled redemption request pays (100 = 1%).
+      - path: vault_target_bps
+        label: Redemption vault target
+        description: Share of TVL the redemption vault is refilled to and a sell prices against, in basis points. Zero stops the refill and prices against the whole vault.
+      - path: disabled
+        label: Disabled
+        description: 1 fails sells and redemption requests with RedemptionOfferDisabled, 0 enables them.
+    address:
+      type: pubkey
+    llm_context: |
+      FIND A REDEMPTION OFFER: call getProgramAccounts on the program with filters dataSize 256 and
+      memcmp of the stablecoin mint at offset 72. An address the user gives is used as is. Put it
+      in the override's account as {"pubkey":"<redemption offer>"}, never in values.
+
+      LIQUIDITY: a sell is paid from the redemption vault, the stablecoin token account owned by
+      Df2s8BbohRw8rF8PSGGiaCNXPMgeiCU4thzarELbV8oF. To drain or fill it, override that token
+      account's balance.
+
+  - id: onre-prop-amm-pair
+    name: Override OnRe Swap Pair
+    description: Override the sell curve of an OnRe instant swap pair, found by stablecoin or by address
+    idl_account_name: PropAmmPairState
+    properties:
+      - path: enabled
+        label: Enabled
+        description: false fails swaps and quotes on the pair with PropAmmPairDisabled.
+      - path: curve_peg_haircut_bps
+        label: Peg haircut
+        description: Haircut a sell takes when it uses the whole wall, in basis points (700 = 7%).
+      - path: curve_exponent_scaled
+        label: Curve exponent
+        description: Power the wall utilization is raised to before the haircut applies (10000 = 1.0). A multiple of 1000, at most 100000, or every sell fails. Lower is harsher on small sells.
+      - path: wall_sensitivity_scaled
+        label: Wall sensitivity
+        description: How fast sell pressure shrinks the wall (10000 = 1.0). Zero keeps the wall at the vault balance.
+      - path: minimum_sell_haircut_onyc
+        label: Minimum sell fee
+        description: Least ONyc a sell pays as its fee, in base units with 9 decimals. A sell smaller than it fails.
+    address:
+      type: pubkey
+    llm_context: |
+      FIND A PAIR: call getProgramAccounts on the program with filters dataSize 460 and memcmp of
+      the stablecoin mint at offset 40. An address the user gives is used as is. Put it in the
+      override's account as {"pubkey":"<pair>"}, never in values. A stablecoin with no pair has no
+      instant swap; say so.
+
+      A sell pays out value x (1 - haircut). The haircut is curve_peg_haircut_bps x
+      utilization ^ curve_exponent, or the cadence haircut that grows with the number of sells in
+      the epoch when that one is larger. Utilization is the sell's value over the wall. The wall
+      is the redemption vault balance, lowered by sell pressure and capped by the redemption
+      offer's vault target. A sell that is small against the wall pays almost no curve haircut,
+      whatever the curve.

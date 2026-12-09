@@ -28,6 +28,7 @@ Protocols that are natively supported by Surfpool will have their IDLs included 
    swap-pressure and vault-inventory templates; its oracle is kept alive. See
    [protocols/solfi/v2/README.md](./protocols/solfi/v2/README.md)
 - **Whirlpool v1** - Orca's concentrated-liquidity AMM, addressed by pool, with the shared fee config override template. See [protocols/whirlpool/README.md](./protocols/whirlpool/README.md)
+- **OnRe** - ONyc issuance and redemption, with offer price, fee, kill switch, market stats and instant-sell curve templates. See [protocols/onre/README.md](./protocols/onre/README.md)
 - **Meteora DLMM / DAMM v2** - Dynamic liquidity market maker and constant-product pools, with by-address pool templates covering price, status, and fees. See [protocols/meteora/README.md](./protocols/meteora/README.md)
 - **Raydium AMM v4 / CLMM / CPMM** - Classic constant-product pools, concentrated-liquidity pools and CP-Swap pools, with pool state, fees, and swap stats override templates. See [protocols/raydium/README.md](./protocols/raydium/README.md)
 

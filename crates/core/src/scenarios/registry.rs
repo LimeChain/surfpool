@@ -93,6 +93,9 @@ pub const WHIRLPOOL_IDL_CONTENT: &str = include_str!("./protocols/whirlpool/v1/i
 pub const WHIRLPOOL_OVERRIDES_CONTENT: &str =
     include_str!("./protocols/whirlpool/v1/overrides.yaml");
 
+pub const ONRE_V1_IDL_CONTENT: &str = include_str!("./protocols/onre/v1/idl.json");
+pub const ONRE_V1_OVERRIDES_CONTENT: &str = include_str!("./protocols/onre/v1/overrides.yaml");
+
 pub const SPL_TOKEN_IDL_CONTENT: &str = include_str!("./protocols/spl-token/idl.json");
 pub const SPL_TOKEN_OVERRIDES_CONTENT: &str = include_str!("./protocols/spl-token/overrides.yaml");
 
@@ -176,6 +179,7 @@ impl TemplateRegistry {
         default.load_solfi_overrides();
         default.load_bisonfi_overrides();
         default.load_whirlpool_overrides();
+        default.load_onre_overrides();
         default.load_spl_token_overrides();
         default.load_pump_overrides();
         default.load_phoenix_overrides();
@@ -392,6 +396,10 @@ impl TemplateRegistry {
             WHIRLPOOL_OVERRIDES_CONTENT,
             "whirlpool",
         );
+    }
+
+    pub fn load_onre_overrides(&mut self) {
+        self.load_protocol_overrides(ONRE_V1_IDL_CONTENT, ONRE_V1_OVERRIDES_CONTENT, "onre");
     }
 
     pub fn load_spl_token_overrides(&mut self) {
@@ -938,11 +946,11 @@ templates:
         // + Raydium CPMM (2) + Meteora (DLMM 1, DAMM v2 2)
         // + Kamino (Lend 17, Scope 3, Farms 5, Swap 2, Vault 5, Liquidity 4 = 36)
         // + Whirlpool (2) + SPL Token (2) + Pump (2) + PumpSwap (3) + GoonFi (4) + HumidiFi (3)
-        // + SolFi (4) + BisonFi (3) + Phoenix Eternal (19) + OpenBook v2 (2) = 94
+        // + SolFi (4) + BisonFi (3) + Phoenix Eternal (19) + OpenBook v2 (2) + OnRe (5) = 99
         assert_eq!(
             registry.count(),
-            94,
-            "Registry should load 94 templates total"
+            99,
+            "Registry should load 99 templates total"
         );
 
         assert!(registry.contains("pyth-price-feed-v2"));
@@ -1001,6 +1009,12 @@ templates:
 
         assert!(registry.contains("whirlpool-pool-state"));
         assert!(registry.contains("whirlpools-config"));
+
+        assert!(registry.contains("onre-offer"));
+        assert!(registry.contains("onre-state"));
+        assert!(registry.contains("onre-market-stats"));
+        assert!(registry.contains("onre-redemption-offer"));
+        assert!(registry.contains("onre-prop-amm-pair"));
 
         assert!(registry.contains("spl-token-account-balance"));
         assert!(registry.contains("spl-token-mint-supply"));
