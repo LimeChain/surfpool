@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796981768916,
+  "lastUpdate": 1797242154478,
   "repoUrl": "https://github.com/LimeChain/surfpool",
   "entries": {
     "surfpool throughput": [
@@ -779,6 +779,66 @@ window.BENCHMARK_DATA = {
             "name": "send_tx_no_profiling/tps_confirmed",
             "value": 2385.3249844278675,
             "range": "2347.9..2399.1",
+            "unit": "tx/s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "micaiahreid@gmail.com",
+            "name": "Micaiah Reid",
+            "username": "MicaiahReid"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "fad3275c4d8fb5543a2e8147180aee58def6b734",
+          "message": "perf(cli): reduce Surfpool startup time to the first TUI frame (#936)",
+          "timestamp": "2026-12-11T09:52:29-05:00",
+          "tree_id": "ab97de6229b2b4b10bb109b0b7dd02f3d784fdb5",
+          "url": "https://github.com/LimeChain/surfpool/commit/fad3275c4d8fb5543a2e8147180aee58def6b734"
+        },
+        "date": 1797242154151,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "gpa/rps",
+            "value": 147.8,
+            "range": "147.8..154.9",
+            "unit": "req/s"
+          },
+          {
+            "name": "reads/rps",
+            "value": 11695.6,
+            "range": "11601.1..11712.3",
+            "unit": "req/s"
+          },
+          {
+            "name": "send_tx_default/send_rate",
+            "value": 2027.6,
+            "range": "2016.2..2048.2",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_default/tps_confirmed",
+            "value": 1983.2670504980083,
+            "range": "1971.4..1997.1",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_no_profiling/send_rate",
+            "value": 2079.6,
+            "range": "2066.9..2123.5",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_no_profiling/tps_confirmed",
+            "value": 2023.9321783534804,
+            "range": "2012.5..2068.4",
             "unit": "tx/s"
           }
         ]
