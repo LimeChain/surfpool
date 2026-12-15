@@ -2954,3 +2954,70 @@ async fn a_higher_spot_discount_leaves_a_holder_liquidatable_for_a_keeper() {
         liquidate_position(&locker, trader.account, "SOL", &symbol).await;
     }
 }
+
+/// A funding payment on a trader's biggest market moves its unsettled funding by the payment on
+/// its position at once, with no price change, and a larger one leaves it liquidatable for a
+/// keeper.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_funding_payment_leaves_a_trader_liquidatable_for_a_keeper() {
+    let remote = Some((client(), CommitmentConfig::confirmed()));
+    let (locker, graph) = phoenix_behavior_locker().await;
+    let trader = graph.trader;
+    play(&locker, graph.clock.slot, vec![cancel_orders(trader, None)]).await;
+    let slot = advance_slots(&locker, &graph, 1);
+    let (symbol, lots) = held_positions(&locker, &remote, &trader)
+        .await
+        .into_iter()
+        .max_by_key(|(_, lots)| lots.unsigned_abs())
+        .unwrap();
+    let map = locker.with_svm_reader(|svm| local_account(svm, &graph.perp_asset_map));
+    let market = phoenix_markets(graph.perp_asset_map, &map.unwrap())
+        .unwrap()
+        .into_iter()
+        .find(|market| market.symbol == symbol)
+        .unwrap();
+    let price = market.mark_ticks as f64 * market.tick_size as f64;
+    let side = lots.signum() as f64;
+    let pay = |percent: f64| {
+        phoenix_override(
+            "phoenix-market-funding-payment",
+            graph.perp_asset_map,
+            &[
+                ("symbol", symbol.as_str()),
+                ("payment_percent", (side * percent).to_string().as_str()),
+            ],
+        )
+    };
+
+    let before = hawkeye_margin(&locker, &graph);
+    play(&locker, slot, vec![pay(1.0)]).await;
+    let charged = hawkeye_margin(&locker, &graph);
+    let owed = (price / 100.0).round() as i64 * lots.abs();
+    assert_eq!(
+        (
+            charged.unsettled_funding_quote_lots - before.unsettled_funding_quote_lots,
+            charged.effective_collateral_quote_lots - before.effective_collateral_quote_lots,
+        ),
+        (-owed, -owed),
+        "{trader}: 1% of the {symbol} mark on {lots} lots"
+    );
+
+    let target =
+        ((charged.backstop_margin_quote_lots + charged.maintenance_margin_quote_lots) / 2) as i64;
+    let rest = charged.effective_collateral_quote_lots - target;
+    assert!(
+        rest > 0,
+        "{trader}: above its maintenance margin: {charged:?}"
+    );
+    play(
+        &locker,
+        slot,
+        vec![pay(rest as f64 / (price * lots.abs() as f64) * 100.0)],
+    )
+    .await;
+    assert_liquidatable_for_a_keeper(
+        &hawkeye_margin(&locker, &graph),
+        &format!("{trader} after a funding payment on {symbol}"),
+    );
+    liquidate_position(&locker, trader, &symbol, &trader.to_string()).await;
+}

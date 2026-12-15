@@ -543,6 +543,7 @@ const CHANGE_PERCENT_FIELD: &str = "change_percent";
 const EFFECTIVE_COLLATERAL_FIELD: &str = "effective_collateral_usdc";
 const SPOT_ASSET_FIELD: &str = "asset";
 const PRICE_USD_FIELD: &str = "price_usd";
+const PAYMENT_PERCENT_FIELD: &str = "payment_percent";
 
 /// phoenix-rise-accounts keeps two fields of a spot collateral asset's own price private. In the
 /// bytes of its `SpotCollateralMetadata`, the key that reports the price is at 144 and the stale
@@ -857,6 +858,20 @@ pub async fn prepare_phoenix_override(
             run_instructions(svm, &context.oracle_reports(target_ticks)?).map(Some)
         }
         "phoenix-spot-price" => spot_price_writes(svm, remote_ctx, values).await.map(Some),
+        "phoenix-market-funding-payment" => {
+            let symbol = text_input(values, MARKET_SYMBOL_FIELD)?;
+            let percent = given(values, PAYMENT_PERCENT_FIELD)
+                .and_then(decimal)
+                .ok_or_else(|| {
+                    SurfpoolError::internal(format!(
+                        "{PAYMENT_PERCENT_FIELD} must be a number such as 2 or -0.5"
+                    ))
+                })?;
+            hydrate(svm, remote_ctx, &[PHOENIX_PERP_ASSET_MAP]).await?;
+            let mut map = local_account(svm, &PHOENIX_PERP_ASSET_MAP)?;
+            map.data = charge_funding(&PHOENIX_PERP_ASSET_MAP, &map.data, symbol, percent)?;
+            Ok(Some(vec![(PHOENIX_PERP_ASSET_MAP, map)]))
+        }
         "phoenix-trader-cancel-orders" => {
             let text = text_input(values, TRADER_FIELD)?;
             let trader = Pubkey::from_str(text).map_err(|e| {
@@ -1290,17 +1305,64 @@ fn rewind_funding_timestamps(
             }
         }
         if rewound {
-            // The metadata layout is private to the crate, so the field's offset is taken from
-            // the decoded copy.
-            let start = offset
-                + metadata.funding_accumulator() as *const FundingAccumulator as usize
-                - metadata.as_bytes().as_ptr() as usize;
+            let start = funding_accumulator_start(offset, &metadata);
             patched.get_or_insert_with(|| data.to_vec())
                 [start..start + size_of::<FundingAccumulator>()]
                 .copy_from_slice(bytemuck::bytes_of(&funding));
         }
     }
     Ok(patched)
+}
+
+/// Where the funding accumulator of the market whose metadata starts at `offset` begins in the
+/// map. The metadata layout is private to the crate, so the offset is taken from the decoded copy.
+fn funding_accumulator_start(offset: usize, metadata: &PerpAssetMetadata) -> usize {
+    offset + metadata.funding_accumulator() as *const FundingAccumulator as usize
+        - metadata.as_bytes().as_ptr() as usize
+}
+
+/// The map with `symbol`'s cumulative funding rate raised by `percent` of its mark price. Phoenix
+/// owes a position (snapshot - cumulative rate) * base lots, so every long then owes that share
+/// of its notional and every short is owed it; a negative `percent` turns the sides around.
+fn charge_funding(
+    account_pubkey: &Pubkey,
+    data: &[u8],
+    symbol: &str,
+    percent: f64,
+) -> SurfpoolResult<Vec<u8>> {
+    let index = map_entries(account_pubkey, data)?
+        .iter()
+        .position(|entry| entry.symbol.matches(symbol))
+        .ok_or_else(|| SurfpoolError::internal(format!("Phoenix lists no market {symbol}")))?;
+    let (offset, metadata) = markets_in_map(account_pubkey, data)?
+        .into_iter()
+        .nth(index)
+        .ok_or_else(|| {
+            invalid_perp_asset_map(account_pubkey, "Phoenix market metadata was not found")
+        })?;
+    let price = metadata.oracle_price().mark_price.price.ticks.as_inner() as f64
+        * metadata.static_market_params().tick_size.as_inner() as f64;
+    let shift = (price * percent / 100.0).round();
+    if shift == 0.0 || shift.abs() >= i64::MAX as f64 {
+        return Err(SurfpoolError::internal(format!(
+            "{PAYMENT_PERCENT_FIELD} {percent} moves {symbol}'s funding by {shift} quote lots per \
+             base lot; give a share of the mark price that is at least one lot and fits"
+        )));
+    }
+    let mut funding = *metadata.funding_accumulator();
+    let rate = bytemuck::cast::<_, i64>(funding.cumulative_funding_rate)
+        .checked_add(shift as i64)
+        .ok_or_else(|| {
+            SurfpoolError::internal(format!(
+                "{PAYMENT_PERCENT_FIELD} {percent} overflows {symbol}'s cumulative funding rate"
+            ))
+        })?;
+    funding.cumulative_funding_rate = bytemuck::cast(rate);
+    let start = funding_accumulator_start(offset, &metadata);
+    let mut charged = data.to_vec();
+    charged[start..start + size_of::<FundingAccumulator>()]
+        .copy_from_slice(bytemuck::bytes_of(&funding));
+    Ok(charged)
 }
 
 #[cfg(test)]
@@ -1763,6 +1825,53 @@ pub(crate) mod tests {
             None,
             "timestamps before the clock stay"
         );
+    }
+
+    #[test]
+    fn a_funding_payment_moves_only_that_markets_cumulative_rate() {
+        let account = two_market_map_account();
+        let rate = |data: &[u8], symbol: &str| {
+            bytemuck::cast::<_, i64>(
+                market(data, symbol)
+                    .funding_accumulator()
+                    .cumulative_funding_rate,
+            )
+        };
+        let btc = market(&account.data, "BTC");
+        let price = btc.oracle_price().mark_price.price.ticks.as_inner() as f64
+            * btc.static_market_params().tick_size.as_inner() as f64;
+        let shift = (price * 2.5 / 100.0).round() as i64;
+        assert!(shift > 0);
+
+        let charged = charge_funding(&PHOENIX_PERP_ASSET_MAP, &account.data, "BTC", 2.5).unwrap();
+        assert_eq!(rate(&charged, "BTC"), rate(&account.data, "BTC") + shift);
+        let mut expected = *btc.funding_accumulator();
+        expected.cumulative_funding_rate = bytemuck::cast(rate(&account.data, "BTC") + shift);
+        assert_eq!(*market(&charged, "BTC").funding_accumulator(), expected);
+        assert!(
+            charged
+                .iter()
+                .zip(&account.data)
+                .filter(|(a, b)| a != b)
+                .count()
+                <= 8,
+            "only the rate's eight bytes change"
+        );
+        assert_eq!(rate(&charged, "SOL"), rate(&account.data, "SOL"));
+        assert_eq!(
+            charge_funding(&PHOENIX_PERP_ASSET_MAP, &charged, "BTC", -2.5).unwrap(),
+            account.data,
+            "the opposite payment puts the rate back"
+        );
+
+        let error = |symbol, percent| {
+            charge_funding(&PHOENIX_PERP_ASSET_MAP, &account.data, symbol, percent)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(error("BTC", 0.0).contains(PAYMENT_PERCENT_FIELD));
+        assert!(error("BTC", 1e30).contains(PAYMENT_PERCENT_FIELD));
+        assert!(error("DOGE", 1.0).contains("no market DOGE"));
     }
 
     #[test]

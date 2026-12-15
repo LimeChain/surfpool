@@ -1,6 +1,6 @@
 # Phoenix Eternal
 
-Surfpool bundles the Phoenix Eternal IDL and 22 override templates, so a scenario can put
+Surfpool bundles the Phoenix Eternal IDL and 23 override templates, so a scenario can put
 Phoenix perpetuals into the state your code needs to see: a market moved to a new price, traders
 set a planned distance from liquidation, a paused market, throttled withdrawals, spot collateral
 at a new price or discount. The templates only
@@ -31,15 +31,21 @@ write fails, the accounts written before it are put back. That holds for one tem
 templates of a scenario run one after another in their slot and are not one unit: a refused
 template is skipped and the ones before it stay applied.
 
-The collateral, stop-loss and permission templates patch one field of one account. The maintenance
-described under "Keeping markets usable" also patches the PerpAssetMap and the spline collections
-directly.
+The collateral, funding payment, stop-loss and permission templates patch one field of one
+account. The maintenance described under "Keeping markets usable" also patches the PerpAssetMap
+and the spline collections directly.
 
 `phoenix-market-funding` sends `UpdateFundingParameters` with the clamp and divisor fields. A
 snapshot can hold a Phoenix program from before those fields, which refuses that instruction. When
 the override sets none of the three, the template then sends the instruction once more without
 them, on a fresh copy of the local VM. An override that sets one of them, zero included, is not
 sent again, and a refusal of both forms reports both reasons.
+
+Those settings act only on funding still to accrue. `phoenix-market-funding-payment` charges
+funding at once: Phoenix owes a position its size times the gap between its funding snapshot and
+the market's cumulative funding rate, so the template raises that rate by a share of the mark
+price. Every open long then owes that share of its notional as unsettled funding and every short
+is owed it.
 
 ## Terms
 
@@ -116,6 +122,7 @@ with `includeOwnedAccounts: true`) or restart the surfnet, and play again.
 | `phoenix-market-max-liquidation-size` | The most base lots one liquidation may close.                                                       | risk authority               |
 | `phoenix-market-open-interest-cap`    | The most open interest the market accepts.                                                          | risk authority               |
 | `phoenix-market-funding`              | Funding interval, period, maximum rate, clamp band and divisor.                                     | market authority             |
+| `phoenix-market-funding-payment`      | Charges every long, or every short, a share of the mark price as funding at once.                   | field write                  |
 | `phoenix-market-fees`                 | Default taker and maker fees.                                                                       | market authority             |
 | `phoenix-market-status`               | Active, PostOnly, Paused or Closed.                                                                 | market authority             |
 | `phoenix-exchange-status`             | The exchange-wide active, gated and maintenance flags.                                              | root authority               |
