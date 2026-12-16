@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797409430624,
+  "lastUpdate": 1797452710081,
   "repoUrl": "https://github.com/LimeChain/surfpool",
   "entries": {
     "surfpool throughput": [
@@ -899,6 +899,66 @@ window.BENCHMARK_DATA = {
             "name": "send_tx_no_profiling/tps_confirmed",
             "value": 2008.4743595702876,
             "range": "1999.0..2037.3",
+            "unit": "tx/s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "102983346+92Infinitus92@users.noreply.github.com",
+            "name": "Georgi Petroff",
+            "username": "92Infinitus92"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ed9c23f5f6636b8260c85a9be965b292667e088d",
+          "message": "feat(scenarios): add the Pyth Core Compatible receiver price feed template (#996)",
+          "timestamp": "2026-12-16T14:17:59-05:00",
+          "tree_id": "e3d87c2cbef04351c15686b48ecf6314176d7818",
+          "url": "https://github.com/LimeChain/surfpool/commit/ed9c23f5f6636b8260c85a9be965b292667e088d"
+        },
+        "date": 1797452709403,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "gpa/rps",
+            "value": 124.8,
+            "range": "121.2..127.2",
+            "unit": "req/s"
+          },
+          {
+            "name": "reads/rps",
+            "value": 10912.9,
+            "range": "10644.2..11072.6",
+            "unit": "req/s"
+          },
+          {
+            "name": "send_tx_default/send_rate",
+            "value": 1914.7,
+            "range": "1911.6..1933.4",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_default/tps_confirmed",
+            "value": 1870.0917357380497,
+            "range": "1866.3..1882.8",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_no_profiling/send_rate",
+            "value": 1956.4,
+            "range": "1898.0..1969.7",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_no_profiling/tps_confirmed",
+            "value": 1910.1235763195764,
+            "range": "1858.3..1920.1",
             "unit": "tx/s"
           }
         ]
