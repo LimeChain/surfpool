@@ -2864,8 +2864,8 @@ async fn a_spot_price_drop_leaves_a_holder_liquidatable_for_a_keeper() {
     liquidate_position(&locker, trader.account, "SOL", symbol).await;
 }
 
-/// `phoenix-spot-collateral` and `phoenix-native-sol-collateral` set the discount Phoenix takes off
-/// a spot balance when it counts it as margin. A higher discount leaves a holder with a position
+/// `phoenix-spot-collateral` sets the discount Phoenix takes off a spot balance, of an SPL asset or
+/// of native SOL, when it counts it as margin. A higher discount leaves a holder with a position
 /// liquidatable, and a keeper liquidates it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_higher_spot_discount_leaves_a_holder_liquidatable_for_a_keeper() {
@@ -2881,43 +2881,32 @@ async fn a_higher_spot_discount_leaves_a_holder_liquidatable_for_a_keeper() {
             .native_sol_spot_metadata()
     };
     let cases = [
-        (
-            asset.symbol.as_str().to_string(),
-            asset.metadata,
-            "phoenix-spot-collateral",
-            graph.perp_asset_map,
-        ),
-        (
-            "SOL".to_string(),
-            native_sol,
-            "phoenix-native-sol-collateral",
-            PHOENIX_GLOBAL_CONFIG,
-        ),
+        (asset.symbol.as_str().to_string(), asset.metadata),
+        ("SOL".to_string(), native_sol),
     ];
-    for (symbol, metadata, template, target) in cases {
+    for (symbol, metadata) in cases {
         let trader = LocalTrader::create(&locker, 10).await.unwrap();
         graph.trader = trader.account;
         let effective = || hawkeye_margin(&locker, &graph).effective_collateral_quote_lots;
         let usdc_only = effective();
-        if template == "phoenix-spot-collateral" {
-            hold_spot(&locker, &trader, &asset, 5).await.unwrap();
-        } else {
+        if symbol == "SOL" {
             deposit_native_sol(&locker, &trader, 5).await.unwrap();
+        } else {
+            hold_spot(&locker, &trader, &asset, 5).await.unwrap();
         }
         let worth = effective() - usdc_only;
         let kept = 10_000 - i64::from(metadata.min_margin_discount().as_inner());
-        let named: &[(&str, &str)] = if template == "phoenix-spot-collateral" {
-            &[("asset", symbol.as_str())]
-        } else {
-            &[]
-        };
         let discount = |bps: i64| {
             let bps = bps.to_string();
-            let discounts = [
-                ("minMarginDiscount", bps.as_str()),
-                ("maxMarginDiscount", bps.as_str()),
-            ];
-            phoenix_override(template, target, &[named, &discounts].concat())
+            phoenix_override(
+                "phoenix-spot-collateral",
+                graph.perp_asset_map,
+                &[
+                    ("asset", symbol.as_str()),
+                    ("minMarginDiscount", bps.as_str()),
+                    ("maxMarginDiscount", bps.as_str()),
+                ],
+            )
         };
 
         play(&locker, graph.clock.slot, vec![discount(5_000)]).await;
@@ -2932,14 +2921,18 @@ async fn a_higher_spot_discount_leaves_a_holder_liquidatable_for_a_keeper() {
             worth,
             "{symbol} back at its discount"
         );
-        let mut above_the_max: Vec<(&str, String)> = named
-            .iter()
-            .map(|(field, value)| (*field, value.to_string()))
-            .collect();
-        above_the_max.push(("minMarginDiscount", "10000".to_string()));
-        let refused = configure(&locker, template, target, &above_the_max)
-            .await
-            .expect_err("a min discount above the max is refused");
+        let above_the_max = [
+            ("asset", symbol.clone()),
+            ("minMarginDiscount", "10000".to_string()),
+        ];
+        let refused = configure(
+            &locker,
+            "phoenix-spot-collateral",
+            graph.perp_asset_map,
+            &above_the_max,
+        )
+        .await
+        .expect_err("a min discount above the max is refused");
         assert!(
             refused.contains("minimum margin discount exceeds maximum margin discount"),
             "{symbol}: {refused}"

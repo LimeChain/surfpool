@@ -598,15 +598,15 @@ templates:
   - id: phoenix-spot-collateral
     name: Phoenix Spot Collateral Settings
     description: >-
-      Set the margin discount of one SPL spot collateral asset, which decides how much of a
-      holder's balance counts as margin.
+      Set the margin discount of one spot collateral asset, native SOL or an SPL token, which
+      decides how much of a holder's balance counts as margin.
     idl_account_name: PerpAssetMap
     properties:
       - path: asset
         type: input
         value_type: string
         label: Spot asset symbol
-        description: Exact symbol of a spot collateral asset, for example JitoSOL
+        description: Exact symbol of a spot collateral asset, for example SOL or JitoSOL
       - path: minMarginDiscount
         type: input
         value_type: string
@@ -626,47 +626,14 @@ templates:
       collateral of every holder at once, so a holder with positions can become liquidatable
       with no price change. Set minMarginDiscount and maxMarginDiscount to the same value, as
       mainnet does; Phoenix refuses a min above the max. Pass them as decimal strings.
-      A field left out keeps its current value. A wrong symbol is refused with the symbols
-      Phoenix registers. Native SOL is not in this list; use phoenix-native-sol-collateral.
+      A field left out keeps its current value. asset SOL is native SOL, which Phoenix values at
+      the SOL market's mark; move that price with phoenix-oracle-price. Any other symbol must be
+      an SPL asset Phoenix registers; a wrong one is refused with the symbols it registers.
       Leave fetchBeforeUse false: a refetch puts every market's prices and factors back to
-      mainnet's while their order books keep earlier moves.
+      mainnet's while their order books keep earlier moves. list_phoenix_markets loads the map.
     address:
       type: pubkey
       value: 2nHGAaEw3D5dd4hVueaUNoygkQFmoeKqRQWnSPqSMFUC
-
-  - id: phoenix-native-sol-collateral
-    name: Phoenix Native SOL Collateral Settings
-    description: >-
-      Set the margin discount of native SOL held as collateral, which decides how much of a
-      holder's SOL counts as margin.
-    idl_account_name: GlobalConfiguration
-    properties:
-      - path: minMarginDiscount
-        type: input
-        value_type: string
-        label: Min margin discount (bps)
-        description: >-
-          Basis points Phoenix takes off the SOL's value, at most the max discount; mainnet uses
-          2000
-      - path: maxMarginDiscount
-        type: input
-        value_type: string
-        label: Max margin discount (bps)
-        description: >-
-          Basis points, at least the min discount; mainnet sets both to the same value
-    llm_context: |
-      Phoenix counts native SOL a trader deposits as margin at the SOL market's mark less this
-      discount: 5 SOL at 100 USD with a discount of 2000 count as 400 USDC. A higher discount
-      lowers the effective collateral of every SOL holder at once. Set minMarginDiscount and
-      maxMarginDiscount to the same value, as mainnet does; Phoenix refuses a min above the max.
-      Pass them as decimal strings. A field left out keeps its current value.
-      To move the price of that SOL, move the SOL market with phoenix-oracle-price.
-      Use fetchBeforeUse: true the first time a scenario changes this account on a surfnet, false
-      after that. It stands alone, so a refetch only drops earlier changes to it.
-    address:
-      type: pubkey
-      value: 2zskx2iyCvb6Stg7RBZkt1f6MrF4dpYtMG3yMvKwqtUZ
-
   - id: phoenix-trader-fees
     name: Phoenix Trader Fees
     description: >-

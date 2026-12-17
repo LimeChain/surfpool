@@ -587,7 +587,7 @@ enum Role {
 
 /// Templates that run one of Phoenix's own configuration instructions, as the role that signs it
 /// on mainnet. Each template's fields are named after the instruction's IDL fields.
-const CONFIG_TEMPLATES: [(&str, &str, Role); 14] = [
+const CONFIG_TEMPLATES: [(&str, &str, Role); 13] = [
     (
         "phoenix-market-risk-factors",
         "UpdatePerpRiskFactors",
@@ -634,11 +634,6 @@ const CONFIG_TEMPLATES: [(&str, &str, Role); 14] = [
     (
         TRADER_CAPABILITIES_TEMPLATE_ID,
         "SetTraderCapability",
-        Role::Risk,
-    ),
-    (
-        "phoenix-native-sol-collateral",
-        "ConfigureNativeSol",
         Role::Risk,
     ),
     (
@@ -714,11 +709,17 @@ async fn run_config_template(
             }
         }
     }
+    let mut instruction = instruction;
     if instruction == "ConfigureSpotCollateral" {
-        let map = local_account(svm, &exchange.perp_asset_map)?;
         let symbol = text_input(&values, SPOT_ASSET_FIELD)?;
-        let asset = spot_asset(&exchange.perp_asset_map, &map.data, symbol)?;
-        values.insert("spotAssetIndex".to_string(), asset.asset_index.into());
+        // Native SOL is not in the PerpAssetMap's spot list: GlobalConfig holds its settings.
+        if symbol == "SOL" {
+            instruction = "ConfigureNativeSol";
+        } else {
+            let map = local_account(svm, &exchange.perp_asset_map)?;
+            let asset = spot_asset(&exchange.perp_asset_map, &map.data, symbol)?;
+            values.insert("spotAssetIndex".to_string(), asset.asset_index.into());
+        }
     }
     let args = if template_id == TRADER_CAPABILITIES_TEMPLATE_ID {
         capability_toggles(&values)?

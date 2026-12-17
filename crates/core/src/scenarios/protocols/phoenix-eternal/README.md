@@ -129,8 +129,7 @@ with `includeOwnedAccounts: true`) or restart the surfnet, and play again.
 | `phoenix-withdraw-limits`             | The withdrawal budget and its refill per slot.                                                      | root authority               |
 | `phoenix-withdraw-parameters`         | Deposit cooldown and withdrawal and queueing fees.                                                  | risk authority               |
 | `phoenix-spot-price`                  | Sets the oracle price of a spot collateral asset that has its own, in USD or by a percentage.       | price reporter               |
-| `phoenix-spot-collateral`             | The margin discount of one SPL spot collateral asset.                                               | risk authority               |
-| `phoenix-native-sol-collateral`       | The margin discount of native SOL held as collateral.                                               | risk authority               |
+| `phoenix-spot-collateral`             | The margin discount of native SOL or of one SPL spot collateral asset.                              | risk authority               |
 | `phoenix-trader-fees`                 | A trader's fee override multipliers.                                                                | market authority             |
 | `phoenix-trader-capabilities`         | Allows or blocks a trader's orders, risk-increasing trades, deposits and withdrawals.               | risk authority               |
 | `phoenix-stop-loss-trigger`           | Edits the two legs of a StopLosses account placed with `PlaceStopLoss`.                             | IDL write                    |
