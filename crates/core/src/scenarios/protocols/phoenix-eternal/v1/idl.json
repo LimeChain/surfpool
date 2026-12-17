@@ -3986,6 +3986,108 @@
       ]
     },
     {
+      "name": "CancelExcessReduceOnly",
+      "docs": [
+        "Permissionless cancellation of reduce-only parents with attached conditionals, followed by reduction of aggregate reduce-only quantities to the current opposing position, least aggressive first."
+      ],
+      "discriminator": [197, 95, 51, 128, 152, 103, 227, 233],
+      "accounts": [
+        {
+          "name": "phoenixProgram",
+          "docs": [
+            "Phoenix Eternal program id; logged to assert the correct executable is invoked."
+          ]
+        },
+        {
+          "name": "phoenixLogAuthority",
+          "docs": [
+            "Phoenix log authority PDA used for emitting on-chain market events."
+          ],
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [108, 111, 103]
+              }
+            ],
+            "program": {
+              "kind": "const",
+              "value": [
+                206, 112, 214, 251, 86, 142, 67, 235, 252, 150, 74, 144, 21,
+                108, 59, 233, 86, 59, 8, 23, 6, 124, 171, 105, 78, 188, 131,
+                239, 221, 179, 126, 134
+              ]
+            }
+          }
+        },
+        {
+          "name": "globalConfiguration",
+          "writable": true,
+          "docs": [
+            "Global configuration PDA that stores mutable exchange-wide configuration."
+          ],
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [103, 108, 111, 98, 97, 108]
+              }
+            ],
+            "program": {
+              "kind": "const",
+              "value": [
+                206, 112, 214, 251, 86, 142, 67, 235, 252, 150, 74, 144, 21,
+                108, 59, 233, 86, 59, 8, 23, 6, 124, 171, 105, 78, 188, 131,
+                239, 221, 179, 126, 134
+              ]
+            }
+          }
+        },
+        {
+          "name": "signer",
+          "signer": true,
+          "docs": ["Any signer; the crank is permissionless."]
+        },
+        {
+          "name": "traderAccount",
+          "writable": true,
+          "docs": ["Trader account PDA that holds position and order state."]
+        },
+        {
+          "name": "perpAssetMap",
+          "writable": true,
+          "docs": [
+            "Perp asset map account used for risk and market metadata validation."
+          ]
+        },
+        {
+          "name": "globalTraderIndex",
+          "writable": true,
+          "docs": [
+            "Global trader index header account; trailing arena accounts may follow in the transaction."
+          ]
+        },
+        {
+          "name": "activeTraderBuffer",
+          "writable": true,
+          "docs": [
+            "Active trader buffer header account; trailing arena accounts may follow in the transaction."
+          ]
+        },
+        {
+          "name": "orderbook",
+          "writable": true,
+          "docs": ["Market orderbook account that stores resting liquidity."]
+        },
+        {
+          "name": "splines",
+          "writable": true,
+          "docs": ["Spline collection account for this market."]
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "CreateConditionalOrdersAccount",
       "docs": [
         "Allocates the trader's conditional-orders PDA so further conditional-order placements can store entries."
@@ -4954,6 +5056,114 @@
           "docs": [
             "Optional conditional orders account for the trader; clears stop loss and trigger state when present."
           ]
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "ForceCancelReduceOnlyTrader",
+      "docs": [
+        "Cancels every resting order of a trader in reduce-only mode on one market and voids its stop losses there. The trader must already be in reduce-only mode, so it can follow SetTraderCapability in the same transaction."
+      ],
+      "discriminator": [168, 98, 164, 150, 153, 71, 105, 109],
+      "accounts": [
+        {
+          "name": "phoenixProgram",
+          "docs": [
+            "Phoenix Eternal program id; logged to assert the correct executable is invoked."
+          ]
+        },
+        {
+          "name": "phoenixLogAuthority",
+          "docs": [
+            "Phoenix log authority PDA used for emitting on-chain market events."
+          ],
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [108, 111, 103]
+              }
+            ],
+            "program": {
+              "kind": "const",
+              "value": [
+                206, 112, 214, 251, 86, 142, 67, 235, 252, 150, 74, 144, 21,
+                108, 59, 233, 86, 59, 8, 23, 6, 124, 171, 105, 78, 188, 131,
+                239, 221, 179, 126, 134
+              ]
+            }
+          }
+        },
+        {
+          "name": "globalConfiguration",
+          "docs": [
+            "Global configuration PDA used to validate exchange-wide account relationships."
+          ],
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [103, 108, 111, 98, 97, 108]
+              }
+            ],
+            "program": {
+              "kind": "const",
+              "value": [
+                206, 112, 214, 251, 86, 142, 67, 235, 252, 150, 74, 144, 21,
+                108, 59, 233, 86, 59, 8, 23, 6, 124, 171, 105, 78, 188, 131,
+                239, 221, 179, 126, 134
+              ]
+            }
+          }
+        },
+        {
+          "name": "authority",
+          "signer": true,
+          "docs": ["Risk authority or trader-management delegate."]
+        },
+        {
+          "name": "maybePermissionAccount",
+          "writable": true,
+          "docs": [
+            "Permission account used for delegated authority validation."
+          ]
+        },
+        {
+          "name": "traderAccount",
+          "writable": true,
+          "docs": ["Trader account PDA that holds position and order state."]
+        },
+        {
+          "name": "perpAssetMap",
+          "writable": true,
+          "docs": [
+            "Perp asset map account used for risk and market metadata validation."
+          ]
+        },
+        {
+          "name": "globalTraderIndex",
+          "writable": true,
+          "docs": [
+            "Global trader index header account; trailing arena accounts may follow in the transaction."
+          ]
+        },
+        {
+          "name": "activeTraderBuffer",
+          "writable": true,
+          "docs": [
+            "Active trader buffer header account; trailing arena accounts may follow in the transaction."
+          ]
+        },
+        {
+          "name": "orderbook",
+          "writable": true,
+          "docs": ["Market orderbook account that stores resting liquidity."]
+        },
+        {
+          "name": "splines",
+          "writable": true,
+          "docs": ["Spline collection account for this market."]
         }
       ],
       "args": []
@@ -8915,7 +9125,16 @@
           "docs": ["Trader account with a short position to settle."]
         }
       ],
-      "args": []
+      "args": [
+        {
+          "name": "params",
+          "type": {
+            "defined": {
+              "name": "SettleClosedMarketPositionParams"
+            }
+          }
+        }
+      ]
     },
     {
       "name": "DeleteTombstonedMarket",
@@ -13525,6 +13744,25 @@
       }
     },
     {
+      "name": "SettleClosedMarketPositionParams",
+      "docs": [
+        "Parameters for settling a long and a short position in a closed market."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "amount",
+            "type": {
+              "defined": {
+                "name": "BaseLots"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
       "name": "MultipleOrderPacket",
       "docs": [
         "Batch order packet for placing multiple post-only limit orders in a single transaction."
@@ -15948,6 +16186,9 @@
           },
           {
             "name": "StopLossCascade"
+          },
+          {
+            "name": "ReduceOnlyUnfillable"
           }
         ]
       }
@@ -24533,8 +24774,8 @@
     },
     {
       "code": 8453,
-      "name": "MarketNoPositionToSettle",
-      "msg": "No position to settle"
+      "name": "MarketInvalidSettleAmount",
+      "msg": "Settle amount is zero or exceeds the long or short position"
     },
     {
       "code": 8454,
@@ -24800,6 +25041,11 @@
       "code": 16417,
       "name": "TraderNotSelected",
       "msg": "Trader is not the selected trader account"
+    },
+    {
+      "code": 16418,
+      "name": "TraderNotReduceOnly",
+      "msg": "Trader is not in reduce-only mode"
     },
     {
       "code": 20481,
@@ -25210,6 +25456,11 @@
       "code": 28942,
       "name": "LiquidationDepositAboveCeiling",
       "msg": "Liquidator deposit exceeds the permitted liquidation ceiling"
+    },
+    {
+      "code": 28943,
+      "name": "LiquidationPartialTransferNotAllowed",
+      "msg": "Only the backstop authority may transfer part of the position in market <asset_id>"
     },
     {
       "code": 29185,
