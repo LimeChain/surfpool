@@ -13,7 +13,7 @@ For Surfpool to understand how to serialize and deserialize account data, it nee
 Protocols that are natively supported by Surfpool will have their IDLs included by default.
 
 **Currently supported protocols:**
-- **Pyth v2** - Price oracle with 4 price feed templates (SOL/USD, BTC/USD, ETH/BTC, ETH/USD)
+- **Pyth v2** - Price oracle with a price feed template for the Pyth Core receiver (`pyth-price-feed-v2`) and one for the Pyth Core Compatible receiver (`pyth-core-compatible-price-feed-v2`); both keep the price they write published. See [protocols/pyth/README.md](./protocols/pyth/README.md)
 - **Chainlink** - Data feeds of the Store program, with a template for a feed's latest round. See [protocols/chainlink/README.md](./protocols/chainlink/README.md)
 - **Jupiter v6** - DEX aggregator with TokenLedger manipulation template
 - **Kamino** – Lending (v1.27.0), Scope oracle, Farms, Swap/LIMO, Earn vaults and Liquidity, across six programs. See [protocols/kamino/README.md](./protocols/kamino/README.md)
@@ -31,6 +31,7 @@ Protocols that are natively supported by Surfpool will have their IDLs included 
 - **OnRe** - ONyc issuance and redemption, with offer price, fee, kill switch, market stats and instant-sell curve templates. See [protocols/onre/README.md](./protocols/onre/README.md)
 - **Meteora DLMM / DAMM v2** - Dynamic liquidity market maker and constant-product pools, with by-address pool templates covering price, status, and fees. See [protocols/meteora/README.md](./protocols/meteora/README.md)
 - **Raydium AMM v4 / CLMM / CPMM** - Classic constant-product pools, concentrated-liquidity pools and CP-Swap pools, with pool state, fees, and swap stats override templates. See [protocols/raydium/README.md](./protocols/raydium/README.md)
+- **PancakeSwap CLMM (Solana)** - Concentrated liquidity AMM, a fork of Raydium CLMM with identical account layouts. See [protocols/pancakeswap/README.md](./protocols/pancakeswap/README.md)
 
 For custom protocols, an IDL can be registered at runtime using the [`surfnet_registerIdl`](https://docs.surfpool.run/rpc/cheatcodes#surfnet-registeridl) RPC cheatcode.
 
@@ -52,6 +53,72 @@ override writes that account again. The exception is [keep-alive](#keep-alive), 
 fields a protocol's own off-chain actor would every slot.
 `surfnet_timeTravel` produces only the next slot before it jumps, so overrides scheduled in the slots
 it skips are never applied; step one slot at a time to play a scenario under a paused clock.
+
+### Scripts: scenarios that react
+
+An override is fixed when its scenario is registered. A scenario can also carry `scripts`: Lua
+5.4 source whose `on_slot(ctx)` function runs once per slot, after the slot's block is confirmed
+and before the slot's overrides are applied. A script reads the chain as the block left it and
+queues overrides or account writes, so a scenario can answer what transactions did: a price that
+moves with a taker's flow, depth that comes back at its own pace.
+
+```json
+{
+  "id": "impact", "name": "Taker impact", "description": "", "overrides": [], "tags": [],
+  "scripts": [{
+    "id": "impact",
+    "name": "impact",
+    "source": "function on_slot(ctx) ... end",
+    "activeFrom": 1,
+    "activeUntil": 400
+  }]
+}
+```
+
+```lua
+local TRADER, SYMBOL, TICKS_PER_LOT = "<trader account>", "SOL", 0.036
+base, seen, impact = nil, 0, 0          -- globals persist between slots
+
+function on_slot(ctx)
+  base = base or ctx.phoenix.bbo(SYMBOL).index_ticks
+  local position = ctx.phoenix.position(TRADER, SYMBOL)
+  local flow = position - seen
+  seen = position
+  if flow == 0 then return end
+  impact = impact + TICKS_PER_LOT * flow
+  ctx.override {
+    template = "phoenix-market-move",
+    values = { symbol = SYMBOL, target_ticks = tostring(math.floor(base + impact + 0.5)) },
+  }
+  ctx.override { template = "phoenix-market-uncross", values = { symbol = SYMBOL } }
+end
+```
+
+- **Interval.** `activeFrom` (default 1), `activeUntil` (default: never) and `every` (default 1)
+  are slots counted from the scenario's base slot, as `scenarioRelativeSlot` is. Past its
+  interval a script is removed. Register with the clock paused, or give the base `slot`, when the
+  first slot matters: a slot that passes between reading the base and registering is one the
+  script was not there for.
+- **`ctx`.** `slot`, `elapsed`, `account(pubkey)`, `override{ template, values, account?, label?,
+  fetch? }`, `set_account(pubkey, { lamports?, data?, owner? })`, `random()`, `log(message)`, and
+  `phoenix.markets()`, `phoenix.bbo(symbol)`, `phoenix.position(trader, symbol)`,
+  `phoenix.quote(symbol, side, lots, trader)`. The table in `script.rs` describes each.
+- **Order.** Scripts due at a slot run in the order they were registered. An account write lands
+  when its script returns; queued overrides apply after the slot's scheduled ones.
+- **Writes.** A second `set_account` on an account in one call patches the first: `lamports`,
+  then `data`, writes both. A script's write reaches account subscribers and Geyser plugins as a
+  scheduled override's does.
+- **Limits.** No `os`, `io`, `require` or `load`; `ctx.random()` is seeded; `pairs` visits keys in
+  sorted order, so a session replays the same. A call past its instruction limit (10 million by
+  default), past 256 Phoenix reads (each `markets`, `bbo`, `position` or `quote` call is one), or
+  a VM past 64 MiB is stopped and applies nothing, even when the script catches the error; 20
+  failed calls in a row disable the script. A call queues at most 1,024 writes and overrides, and 64 MiB of logs, account data
+  and override values: one more is refused, an error the script can catch.
+- **All or nothing.** A scenario is refused whole: when a script does not load or an override's
+  slot overflows, nothing of it is registered, and scripts already running under the same ids
+  go on with their state.
+- **Not kept.** Scripts are not part of a snapshot, a network reset drops them, and a copy of a
+  surfnet (a profiling sandbox) runs none.
 
 ### On-chain integration tests
 

@@ -661,6 +661,11 @@ impl StartSimnet {
             tpu_port: DEFAULT_TPU_PORT,
             tpu_quic_port: self.network.tpu_quic_port,
             cheatcode_lock: self.svm.cheatcode_lock(),
+            // From the environment, not a flag: a flag shows in every
+            // process listing, and the secret is what keeps the port private.
+            secret_path: env::var("SURFPOOL_SECRET_PATH")
+                .ok()
+                .filter(|secret| !secret.is_empty()),
         }
     }
 
@@ -881,7 +886,7 @@ pub struct ExecuteRunbook {
     )]
     #[cfg(feature = "supervisor_ui")]
     pub network_binding_port: u16,
-    /// Set the port for hosting the web UI
+    /// Set the IP address for hosting the web UI
     #[arg(
         long = "ip",
         short = 'i',

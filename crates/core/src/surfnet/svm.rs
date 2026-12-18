@@ -103,10 +103,11 @@ use crate::{
     helpers::time_travel::{clock_for_slot, timestamp_seconds},
     rpc::utils::convert_transaction_metadata_from_canonical,
     scenarios::{
-        TemplateRegistry, account_data_values,
+        account_data_values,
         keep_alive::{KeepAliveBinding, KeepAliveSource},
-        protocols::phoenix_eternal::v1::state_builder::{
-            prepare_phoenix_override, write_all_or_none,
+        protocols::{
+            phoenix_eternal::v1::state_builder::{prepare_phoenix_override, write_all_or_none},
+            pump::v1::extend_short_pump_account,
         },
         template_registry,
     },
@@ -692,6 +693,9 @@ pub struct SurfnetSvm {
     /// The accounts keep-alive rewrites every slot, from the slot a scenario's override first
     /// touched them. Kept in memory only, so a restart on a persistent database stops keep-alive.
     pub keep_alive_bindings: BTreeSet<KeepAliveBinding>,
+    /// Scripts called once per slot, which read the chain and queue overrides
+    /// ([`crate::scenarios::script`]).
+    pub scenario_scripts: crate::scenarios::script::ScenarioScripts,
     /// Tracks accounts that should not be downloaded from the remote RPC.
     /// This includes accounts explicitly closed locally and accounts marked offline via cheatcodes.
     /// The key is the account pubkey as a string. If `include_owned_accounts` is true,
@@ -993,6 +997,8 @@ impl SurfnetSvm {
             streamed_accounts: OverlayStorage::wrap(self.streamed_accounts.clone_box()),
             scheduled_overrides: OverlayStorage::wrap(self.scheduled_overrides.clone_box()),
             keep_alive_bindings: self.keep_alive_bindings.clone(),
+            // A sandbox confirms no blocks of its own, so it runs no scripts.
+            scenario_scripts: Default::default(),
 
             // Clone non-storage fields normally
             transactions_queued_for_confirmation: self.transactions_queued_for_confirmation.clone(),
@@ -1078,12 +1084,13 @@ impl SurfnetSvm {
     }
 
     fn register_builtin_template_idls(&mut self) {
-        let registry = TemplateRegistry::new();
-        let templates = registry.templates.into_values();
-        for template in templates.chain(registry.keep_alive_templates.into_values()) {
+        // The bundled registry is parsed once per process; the HTTP server shares it.
+        let registry = template_registry();
+        let templates = registry.templates.values();
+        for template in templates.chain(registry.keep_alive_templates.values()) {
             // Templates for programs with no IDL have nothing to register; they write through
             // `raw_layout` instead.
-            let Some(idl) = template.idl else {
+            let Some(idl) = &template.idl else {
                 continue;
             };
             // Templates of one program share its IDL, and a persistent store keeps the IDLs of
@@ -1101,11 +1108,11 @@ impl SurfnetSvm {
             if newest.is_some()
                 && effective
                     .take_while(|v| Some(v.0) == newest)
-                    .all(|v| v.1 == idl)
+                    .all(|v| &v.1 == idl)
             {
                 continue;
             }
-            let _ = self.register_idl(idl, None);
+            let _ = self.register_idl(idl.clone(), None);
         }
     }
 
@@ -1504,6 +1511,7 @@ impl SurfnetSvm {
             recent_blockhashes: VecDeque::new(),
             scheduled_overrides: scheduled_overrides_db,
             keep_alive_bindings: BTreeSet::new(),
+            scenario_scripts: Default::default(),
             offline_accounts: offline_accounts_db,
             genesis_slot: default_genesis_slot,
             genesis_updated_at: updated_at,
@@ -2724,6 +2732,7 @@ impl SurfnetSvm {
         self.streamed_accounts.clear()?;
         self.scheduled_overrides.clear()?;
         self.keep_alive_bindings.clear();
+        self.scenario_scripts.clear();
 
         let current_time = chrono::Utc::now().timestamp_millis() as u64;
         self.updated_at = current_time;
@@ -3953,6 +3962,25 @@ impl SurfnetSvm {
                 };
 
                 let idl = &versioned_idl.1;
+
+                let account = match extend_short_pump_account(
+                    self,
+                    remote_ctx,
+                    &account_pubkey,
+                    account,
+                    idl,
+                )
+                .await
+                {
+                    Ok(account) => account,
+                    Err(e) => {
+                        warn!(
+                            "Skipping override {} for {}: {}",
+                            override_instance.id, account_pubkey, e
+                        );
+                        continue;
+                    }
+                };
 
                 // Get account data
                 let account_data = account.data();
@@ -5531,27 +5559,104 @@ impl SurfnetSvm {
         Ok(fixtures)
     }
 
-    /// Registers a scenario for execution by scheduling its overrides
+    /// Calls every scenario script due at the slot that just opened, in registration order.
+    /// A script's account writes land before the next script runs; the overrides it queues join
+    /// the slot's scheduled ones, which [`Self::materialize_overrides`] applies next. A script
+    /// that fails, or a write that does, is reported and never stops the slot.
+    pub fn run_scenario_scripts(&mut self) {
+        if self.scenario_scripts.is_empty() {
+            return;
+        }
+        let slot = self.latest_epoch_info.absolute_slot;
+        // The scripts read `self`, so they leave it for the calls.
+        let mut scripts = std::mem::take(&mut self.scenario_scripts);
+        scripts.retire(slot);
+        for index in 0..scripts.len() {
+            if let Some(run) = scripts.run_at(index, self, slot) {
+                self.apply_script_run(run, slot);
+            }
+        }
+        self.scenario_scripts = scripts;
+    }
+
+    fn apply_script_run(&mut self, run: crate::scenarios::script::ScriptRun, slot: Slot) {
+        use crate::scenarios::script::Action;
+
+        for line in run.logs {
+            self.simnet_events_tx
+                .info(format!("[{}] {}", run.name, line));
+        }
+        if let Some(error) = run.error {
+            let disabled = if run.disabled {
+                " (script disabled)"
+            } else {
+                ""
+            };
+            self.simnet_events_tx.warn(format!(
+                "Scenario script {} failed at slot {}{}: {}",
+                run.name, slot, disabled, error
+            ));
+            return;
+        }
+        let mut queued = Vec::new();
+        for action in run.actions {
+            match action {
+                Action::Override(instance) => queued.push(*instance),
+                Action::SetAccount(pubkey, account) => {
+                    // As a scheduled override's write: Geyser plugins hear of it too.
+                    if let Err(e) = self.set_scenario_override_account(&pubkey, account, slot) {
+                        self.simnet_events_tx.warn(format!(
+                            "Scenario script {} could not write {} at slot {}: {}",
+                            run.name, pubkey, slot, e
+                        ));
+                    }
+                }
+            }
+        }
+        if queued.is_empty() {
+            return;
+        }
+        let stored = self.scheduled_overrides.get(&slot).and_then(|scheduled| {
+            let mut slot_overrides = scheduled.unwrap_or_default();
+            slot_overrides.extend(queued);
+            self.scheduled_overrides.store(slot, slot_overrides)
+        });
+        if let Err(e) = stored {
+            self.simnet_events_tx.warn(format!(
+                "Scenario script {} could not queue its overrides at slot {}: {}",
+                run.name, slot, e
+            ));
+        }
+    }
+
+    /// Registers a scenario for execution by scheduling its overrides and installing its scripts.
     ///
     /// The `slot` parameter is the base slot from which relative override slot heights are calculated.
     /// If not provided, uses the current slot.
+    ///
+    /// A scenario that is refused changes nothing: its scripts are compiled and its overrides'
+    /// slots are checked before any of them is registered, so the scripts already running, some
+    /// perhaps under the same ids, go on as they were.
     pub fn register_scenario(
         &mut self,
         scenario: surfpool_types::Scenario,
         slot: Option<Slot>,
     ) -> SurfpoolResult<()> {
+        use crate::scenarios::script::ScenarioScripts;
+
         // Use provided slot or current slot as the base for relative slot heights
         let base_slot = slot.unwrap_or(self.latest_epoch_info.absolute_slot);
 
         info!(
-            "Registering scenario: {} ({}) with {} overrides at base slot {}",
+            "Registering scenario: {} ({}) with {} overrides and {} scripts at base slot {}",
             scenario.name,
             scenario.id,
             scenario.overrides.len(),
+            scenario.scripts.len(),
             base_slot
         );
 
-        // Every slot is checked before anything is stored, so a bad override leaves no partial plan.
+        // Everything that can refuse the scenario, first.
         let mut scheduled = Vec::with_capacity(scenario.overrides.len());
         for override_instance in scenario.overrides {
             let scenario_relative_slot = override_instance.scenario_relative_slot;
@@ -5564,12 +5669,21 @@ impl SurfnetSvm {
             })?;
             scheduled.push((absolute_slot, override_instance));
         }
+        let scripts = scenario
+            .scripts
+            .into_iter()
+            .map(|script| {
+                ScenarioScripts::load(script, base_slot)
+                    .map_err(|error| SurfpoolError::invalid_params(error.to_string()))
+            })
+            .collect::<SurfpoolResult<Vec<_>>>()?;
 
+        // Only storage can fail from here. The scripts go in last, so a scenario whose
+        // overrides could not all be stored runs no script against half a schedule.
         for (absolute_slot, override_instance) in scheduled {
-            let scenario_relative_slot = override_instance.scenario_relative_slot;
             debug!(
                 "Scheduling override at absolute slot {} (base {} + relative {})",
-                absolute_slot, base_slot, scenario_relative_slot
+                absolute_slot, base_slot, override_instance.scenario_relative_slot
             );
 
             let mut slot_overrides = self
@@ -5580,6 +5694,7 @@ impl SurfnetSvm {
             self.scheduled_overrides
                 .store(absolute_slot, slot_overrides)?;
         }
+        self.scenario_scripts.install(scripts);
 
         Ok(())
     }
@@ -7271,7 +7386,7 @@ mod tests {
         let epoch_schedule = svm.inner.get_sysvar::<EpochSchedule>();
         assert!(!epoch_schedule.warmup);
 
-        let registry = TemplateRegistry::new();
+        let registry = crate::scenarios::TemplateRegistry::new();
         let mut checked = 0usize;
         for (_, template) in registry.templates {
             // Templates for programs that publish no IDL have nothing to register.
@@ -9615,6 +9730,7 @@ mod tests {
             description: String::new(),
             tags: vec![],
             overrides: vec![far],
+            scripts: vec![],
         };
 
         assert!(
