@@ -48,7 +48,7 @@ const TAKER: Pubkey = Pubkey::from_str_const("CsqNfUnwbVbDQRQFUGCRCik8auK1ExfvwT
 
 const ASSET_SIZE: usize = 624;
 const PAIR_SIZE: usize = 658;
-const ORACLE_SIZE: usize = 4144;
+const ORACLE_SIZE: usize = 4403;
 /// The core program indexes oracle entries by a u16 below 96.
 const ENTRIES: usize = 96;
 const TIME_MASK: u64 = 0x0199_76b9_5796;

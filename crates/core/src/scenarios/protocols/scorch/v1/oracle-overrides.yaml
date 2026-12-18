@@ -1,5 +1,5 @@
 protocol: Scorch
-# Scorch ships no program semver; these offsets describe its 4144-byte oracle.
+# Scorch ships no program semver; these offsets describe its 4403-byte oracle.
 version: v1
 account_type: Oracle
 

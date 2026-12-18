@@ -46,12 +46,12 @@ changing any of them moves SOL/USDC and SOL/USDT alike.
 
 | Account      | Size | Offset         | Field                                    | Encoding                 | Written by             |
 | ------------ | ---- | -------------- | ---------------------------------------- | ------------------------ | ---------------------- |
-| Oracle       | 4144 | 194            | unit of every ladder size, `1`           | u64                      | read only              |
-| Oracle       | 4144 | 210 + 32 × i   | price of asset index `i`                 | rotated, XOR-masked u64  | `scorch-oracle-price`  |
-| Oracle       | 4144 | 218 + 32 × i   | price scale                              | u64, a power of ten      | read only              |
-| Oracle       | 4144 | 226 + 32 × i   | slot the price was published in          | u64                      | keep-alive (all 96)    |
-| Oracle       | 4144 | 234 + 32 × i   | unix milliseconds of publication         | u64 XOR `0x19976b95796`  | keep-alive (all 96)    |
-| Oracle       | 4144 | 3282           | records `[u8 type][u16 length][payload]`; type 5 is the slot factor, `200` | records | read only |
+| Oracle       | 4403 | 194            | unit of every ladder size, `1`           | u64                      | read only              |
+| Oracle       | 4403 | 210 + 32 × i   | price of asset index `i`                 | rotated, XOR-masked u64  | `scorch-oracle-price`  |
+| Oracle       | 4403 | 218 + 32 × i   | price scale                              | u64, a power of ten      | read only              |
+| Oracle       | 4403 | 226 + 32 × i   | slot the price was published in          | u64                      | keep-alive (all 96)    |
+| Oracle       | 4403 | 234 + 32 × i   | unix milliseconds of publication         | u64 XOR `0x19976b95796`  | keep-alive (all 96)    |
+| Oracle       | 4403 | 3282           | records `[u8 type][u16 length][payload]`; type 5 is the slot factor, `200` | records | read only |
 | AssetConfig  | 624  | 0              | tag `1`                                  | u8                       | read only              |
 | AssetConfig  | 624  | 1              | `status`; bit 0 set means trading        | u8                       | `scorch-asset-status`  |
 | AssetConfig  | 624  | 2              | `fee`; `0xffffffff` means none           | u32                      | `scorch-asset-spread`  |
