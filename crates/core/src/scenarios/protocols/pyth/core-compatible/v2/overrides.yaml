@@ -7,6 +7,7 @@ tags:
   - oracle
   - price-feed
   - defi
+  - clock-sensitive
 
 keep_alive:
   - template: pyth-core-compatible-price-publication
@@ -27,7 +28,7 @@ templates:
         description: Uncertainty band around the price, in the same scale as price
       - path: price_message.exponent
         label: Exponent
-        description: Decimal exponent, normally -8 and -10 on some feeds. Rescales every price field
+        description: Decimal exponent, usually -8 (-10 on some feeds). Rescales every price field
       - path: price_message.publish_time
         label: Publish Time
         description: 'Unix seconds of this update, interpreted against the Surfnet clock. Keep-alive writes the Clock time every slot, so a value set here holds only in an override with "keepAlive": []'
