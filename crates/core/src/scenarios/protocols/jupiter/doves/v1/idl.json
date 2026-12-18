@@ -617,6 +617,10 @@
           {
             "name": "redstone_feed",
             "type": "pubkey"
+          },
+          {
+            "name": "timestamp_us",
+            "type": "i64"
           }
         ],
         "kind": "struct"

@@ -273,6 +273,11 @@ which the engine cannot read. `perps/v1/idl.json` is that IDL after `anchor idl 
 | on-chain legacy IDL | `1292d2ecec3f6c17501704a423f1e0f4c2cde25b7821cabeeb2b98eb52168861` |
 | `perps/v1/idl.json` | `8d9860d8baf41478d8a44f9507611043ffa685c8d1e801ee032c16817a46b3f3` |
 
-Doves publishes a current Anchor IDL in account `4D2RLxRVWjGUp7E45noWC6x7BfmSQbQ4mQevHvTV5ai6`.
-`doves/v1/idl.json` is that IDL as fetched, unchanged (sha256
-`4945d1b7f0782cf0221e0fc9953ec2f8560604ea8aeb79fd76962a2417e71b2c`).
+Doves publishes an Anchor IDL in account `4D2RLxRVWjGUp7E45noWC6x7BfmSQbQ4mQevHvTV5ai6`
+(sha256 `4945d1b7f0782cf0221e0fc9953ec2f8560604ea8aeb79fd76962a2417e71b2c`). The deployed program
+writes one field that IDL does not declare: after `redstone_feed`, an `AgPriceFeed` holds an i64,
+the publish time in microseconds (`timestamp` x 10^6 plus the fraction of a second), and then
+zeroed space. The engine cannot decode a feed without it, so `doves/v1/idl.json` is that IDL with
+the field added as `timestamp_us` and nothing else changed (sha256
+`8b73ef7044ee74e4defe7469998b4a48b94a0ecfd674e2bd182594fa383012b2`). Perps checks a feed's age by
+`timestamp`, so the templates do not write `timestamp_us`.
