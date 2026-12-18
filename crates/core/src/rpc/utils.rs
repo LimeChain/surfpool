@@ -3,6 +3,10 @@ use std::any::type_name;
 use base64::prelude::*;
 use jsonrpc_core::{Error, Result};
 use litesvm::types::TransactionMetadata;
+pub(crate) use solana_client::rpc_request::{
+    MAX_GET_INFLATION_REWARD_ADDRESSES, MAX_GET_SIGNATURE_STATUSES_QUERY_ITEMS,
+    MAX_MULTIPLE_ACCOUNTS,
+};
 use solana_client::{
     rpc_config::{RpcTokenAccountsFilter, RpcTransactionConfig},
     rpc_filter::RpcFilterType,
@@ -56,6 +60,17 @@ pub(crate) fn verify_filters(filters: &[RpcFilterType]) -> Result<()> {
     }
     for filter in filters {
         verify_filter(filter)?;
+    }
+    Ok(())
+}
+
+pub(crate) const MAX_PRIORITIZATION_FEE_ACCOUNTS: usize = 128;
+
+pub(crate) fn verify_input_count(len: usize, max: usize) -> SurfpoolResult<()> {
+    if len > max {
+        return Err(SurfpoolError::invalid_params(format!(
+            "Too many inputs provided; max {max}"
+        )));
     }
     Ok(())
 }
@@ -131,7 +146,8 @@ const MAX_BASE64_SIZE: usize = 5464; // Golden, bump if MAX_TRANSACTION_SIZE cha
 /// Highest transaction version supported by this Surfpool release.
 pub const MAX_SUPPORTED_TRANSACTION_VERSION: u8 = 1;
 
-fn wire_size_limit(wire_output: &[u8]) -> usize {
+/// The largest wire size allowed for a transaction of the version `wire_output` starts with.
+pub(crate) fn wire_size_limit(wire_output: &[u8]) -> usize {
     // V1 messages and transactions both start with the V1 message prefix. Legacy and V0
     // transactions start with their short-vec signature count instead.
     if wire_output.first().copied() == Some(V1_PREFIX) {

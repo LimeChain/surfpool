@@ -914,7 +914,6 @@ pub struct SimnetConfig {
     pub block_production_mode: BlockProductionMode,
     pub airdrop_addresses: Vec<Pubkey>,
     pub airdrop_token_amount: u64,
-    pub expiry: Option<u64>,
     pub instruction_profiling_enabled: bool,
     pub max_profiles: usize,
     pub log_bytes_limit: Option<usize>,
@@ -945,7 +944,6 @@ impl Default for SimnetConfig {
             block_production_mode: BlockProductionMode::Clock,
             airdrop_addresses: vec![],
             airdrop_token_amount: 0,
-            expiry: None,
             instruction_profiling_enabled: true,
             max_profiles: DEFAULT_PROFILING_MAP_CAPACITY,
             log_bytes_limit: Some(10_000),
@@ -995,12 +993,25 @@ pub struct RpcConfig {
     pub ws_port: u16,
     pub gossip_port: u16,
     pub tpu_port: u16,
+    /// Port the TPU QUIC server binds, and `getClusterNodes` advertises. With
+    /// `0` the OS picks a free port.
     pub tpu_quic_port: u16,
     /// Cheatcodes locked before the RPC server accepts its first request, as
     /// if by `surfnet_disableCheatcode` with `{"lockout": true}`.
     #[serde(default)]
     pub cheatcode_lock: Option<CheatcodeFilter>,
+    /// When set, the HTTP and WebSocket servers answer only requests to
+    /// `/<secret_path>`; any other path gets a 404 before any method runs,
+    /// standard methods included. Lets a host keep the surfnet's own port
+    /// private from other processes on the machine that can reach it.
+    #[serde(default)]
+    pub secret_path: Option<String>,
 }
+
+/// Longest `secret_path` accepted. 256 bytes holds any random secret worth
+/// using (a 256-bit secret is 43 base64url characters) with room to spare,
+/// and keeps the request line far below servers' URI limits.
+pub const SECRET_PATH_LENGTH_MAX: usize = 256;
 
 impl RpcConfig {
     pub fn get_rpc_base_url(&self) -> String {
@@ -1008,6 +1019,58 @@ impl RpcConfig {
     }
     pub fn get_ws_base_url(&self) -> String {
         format!("{}:{}", self.bind_host, self.ws_port)
+    }
+
+    /// Whether `secret_path` can be served. It must be one URL path segment
+    /// that every client sends byte for byte: 1 to [`SECRET_PATH_LENGTH_MAX`]
+    /// of the URL's unreserved characters (`A-Z a-z 0-9 - . _ ~`). Anything
+    /// else (`#`, `?`, `/`, `%`, a space) is cut, split or re-encoded by some
+    /// client, which then asks for a path the server doesn't answer.
+    pub fn validate_secret_path(&self) -> Result<(), String> {
+        let Some(secret) = &self.secret_path else {
+            return Ok(());
+        };
+        if secret.is_empty() || secret.len() > SECRET_PATH_LENGTH_MAX {
+            return Err(format!(
+                "The RPC secret path must be 1 to {SECRET_PATH_LENGTH_MAX} characters, not {}",
+                secret.len()
+            ));
+        }
+        let unreserved = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~');
+        // The error names where, never what: the secret is not to reach a log, even in part.
+        if let Some(position) = secret.chars().position(|c| !unreserved(c)) {
+            return Err(format!(
+                "The RPC secret path may only hold A-Z, a-z, 0-9, '-', '.', '_' and '~': \
+                 character {} is none of them",
+                position + 1
+            ));
+        }
+        Ok(())
+    }
+
+    /// The path every RPC request must carry: `/<secret>`, or nothing when
+    /// no secret is set.
+    pub fn secret_path_prefix(&self) -> String {
+        self.secret_path
+            .as_ref()
+            .map(|secret| format!("/{secret}"))
+            .unwrap_or_default()
+    }
+
+    /// The HTTP RPC URL a client on this machine uses, secret path included.
+    /// A wildcard bind address is reached on loopback. Unlike the public URL
+    /// a reverse proxy may advertise, this one always reaches this process.
+    pub fn local_rpc_url(&self) -> String {
+        let host = match self.bind_host.as_str() {
+            "0.0.0.0" => "127.0.0.1",
+            "::" | "[::]" => "[::1]",
+            host => host,
+        };
+        format!(
+            "http://{host}:{}{}",
+            self.bind_port,
+            self.secret_path_prefix()
+        )
     }
 }
 
@@ -1019,8 +1082,11 @@ impl Default for RpcConfig {
             ws_port: DEFAULT_WS_PORT,
             gossip_port: DEFAULT_GOSSIP_PORT,
             tpu_port: DEFAULT_TPU_PORT,
-            tpu_quic_port: DEFAULT_TPU_QUIC_PORT,
+            // Embedders run surfnets side by side, and clients find the port through
+            // `getClusterNodes`.
+            tpu_quic_port: 0,
             cheatcode_lock: None,
+            secret_path: None,
         }
     }
 }
@@ -1099,6 +1165,7 @@ impl CloudSurfnetRpcGating {
                 "surfnet_streamAccount".into(),
                 "surfnet_streamAccounts".into(),
                 "surfnet_getStreamedAccounts".into(),
+                "snapshotSubscribe".into(),
             ],
         }
     }
@@ -1301,6 +1368,68 @@ pub struct ConfidentialTransferAccountUpdate {
     /// The maximum pending-balance credit counter (default 65536).
     #[cfg_attr(feature = "ts-bindings", ts(optional, type = "number | bigint"))]
     pub maximum_pending_balance_credit_counter: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(
+    feature = "ts-bindings",
+    derive(ts_rs::TS),
+    ts(export, optional_fields)
+)]
+pub struct MintUpdate {
+    /// providing this value sets the number of decimals of the mint
+    pub decimals: Option<u8>,
+    /// providing this value sets the mint authority: a base58 pubkey, or the
+    /// literal string "null" to clear the authority
+    #[cfg_attr(feature = "ts-bindings", ts(optional, type = "string"))]
+    pub mint_authority: Option<SetSomeAccount>,
+    /// providing this value sets the total supply of the mint
+    #[cfg_attr(feature = "ts-bindings", ts(optional, type = "number | bigint"))]
+    pub supply: Option<u64>,
+    /// providing this value writes the Token-2022 confidential-transfer mint
+    /// extension (Token-2022 only)
+    pub confidential: Option<ConfidentialTransferMintUpdate>,
+}
+
+/// Writes the Token-2022 `ConfidentialTransferMint` extension on a mint created
+/// via `surfnet_setMint`.
+///
+/// This is a test-only cheatcode: it writes the extension directly, bypassing
+/// the real on-chain `ConfidentialTransferInitializeMint` instruction, so a mint
+/// with a chosen auditor can be created without forking one from mainnet.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(
+    feature = "ts-bindings",
+    derive(ts_rs::TS),
+    ts(export, optional_fields)
+)]
+pub struct ConfidentialTransferMintUpdate {
+    /// The authority that approves new confidential accounts and updates this
+    /// config (base58). Omitted keeps the current value, null when first written;
+    /// an explicit null removes the authority.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    #[cfg_attr(feature = "ts-bindings", ts(optional, type = "string | null"))]
+    pub authority: Option<Option<String>>,
+    /// The auditor's ElGamal public key (base58 or base64, 32 bytes), which every
+    /// confidential transfer on this mint also encrypts its amount to. Omitted
+    /// keeps the current value, null (no auditor) when first written; an explicit
+    /// null removes the auditor.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    #[cfg_attr(feature = "ts-bindings", ts(optional, type = "string | null"))]
+    pub auditor_elgamal_pubkey: Option<Option<String>>,
+    /// Whether new confidential accounts are approved on creation. Omitted keeps
+    /// the current value, true when first written.
+    pub auto_approve_new_accounts: Option<bool>,
 }
 
 /// The owner's confidential-transfer secrets, passed to
@@ -1879,8 +2008,8 @@ impl CheatcodeFilter {
     }
 
     /// Fails on `All` with anything but `"all"`, or a list naming a method
-    /// that isn't a cheatcode. A lock that names a typo would leave the
-    /// method it meant open, so a surfnet must not start with one.
+    /// that [`is_lockable_method`] rejects. A lock that names a typo would
+    /// leave the method it meant open, so a surfnet must not start with one.
     pub fn validate(&self) -> Result<(), String> {
         match self {
             Self::All(all) if all == "all" => Ok(()),
@@ -1891,12 +2020,12 @@ impl CheatcodeFilter {
                 let unknown: Vec<&str> = methods
                     .iter()
                     .map(String::as_str)
-                    .filter(|m| !SURFNET_CHEATCODE_METHODS.contains(m))
+                    .filter(|m| !is_lockable_method(m))
                     .collect();
                 if unknown.is_empty() {
                     Ok(())
                 } else {
-                    Err(format!("not cheatcode methods: {}", unknown.join(", ")))
+                    Err(format!("not lockable methods: {}", unknown.join(", ")))
                 }
             }
         }
@@ -1910,7 +2039,7 @@ impl CheatcodeFilter {
 /// `surfpool-core/src/rpc/surfnet_cheatcodes.rs` asserts it matches the
 /// methods actually registered by the `SurfnetCheatcodes` trait, so adding,
 /// removing, or renaming a cheatcode without updating this list fails CI.
-pub const SURFNET_CHEATCODE_METHODS: [&str; 28] = [
+pub const SURFNET_CHEATCODE_METHODS: [&str; 29] = [
     "surfnet_cloneProgramAccount",
     "surfnet_deriveConfidentialKeys",
     "surfnet_disableCheatcode",
@@ -1932,6 +2061,7 @@ pub const SURFNET_CHEATCODE_METHODS: [&str; 28] = [
     "surfnet_resetNetwork",
     "surfnet_resumeClock",
     "surfnet_setAccount",
+    "surfnet_setMint",
     "surfnet_setProgramAuthority",
     "surfnet_setSupply",
     "surfnet_setTokenAccount",
@@ -1960,6 +2090,12 @@ pub const GATED_RPC_METHODS: [&str; 6] = [
 /// Whether `method` is subject to cheatcode gating.
 pub fn is_gated_method(method: &str) -> bool {
     method.starts_with("surfnet_") || GATED_RPC_METHODS.contains(&method)
+}
+
+/// Whether `method` can be named in a startup cheatcode lock: a known
+/// `surfnet_*` cheatcode or one of the [`GATED_RPC_METHODS`].
+pub fn is_lockable_method(method: &str) -> bool {
+    SURFNET_CHEATCODE_METHODS.contains(&method) || GATED_RPC_METHODS.contains(&method)
 }
 
 impl CheatcodeConfig {
@@ -2282,6 +2418,11 @@ mod tests {
         assert!(CheatcodeFilter::all().validate().is_ok());
         assert!(
             CheatcodeFilter::list(["surfnet_setAccount", "surfnet_timeTravel"])
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            CheatcodeFilter::list(["surfnet_setAccount", "snapshotSubscribe"])
                 .validate()
                 .is_ok()
         );
@@ -2776,5 +2917,65 @@ mod simnet_events_tx_tests {
         let (tx, rx) = SimnetEventsTx::channel(1);
         drop(rx);
         tx.emit(SimnetEvent::Aborted("no audience".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod rpc_secret_path_tests {
+    use super::{RpcConfig, SECRET_PATH_LENGTH_MAX};
+
+    fn with_secret(bind_host: &str, secret: Option<&str>) -> RpcConfig {
+        RpcConfig {
+            bind_host: bind_host.to_string(),
+            bind_port: 8899,
+            secret_path: secret.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_local_url_carries_the_secret_and_reaches_loopback() {
+        assert_eq!(
+            with_secret("127.0.0.1", None).local_rpc_url(),
+            "http://127.0.0.1:8899"
+        );
+        assert_eq!(
+            with_secret("0.0.0.0", Some("s3cret")).local_rpc_url(),
+            "http://127.0.0.1:8899/s3cret"
+        );
+        assert_eq!(
+            with_secret("::", Some("s3cret")).local_rpc_url(),
+            "http://[::1]:8899/s3cret"
+        );
+    }
+
+    #[test]
+    fn only_one_unreserved_segment_is_a_secret() {
+        assert!(
+            with_secret("127.0.0.1", None)
+                .validate_secret_path()
+                .is_ok()
+        );
+        assert!(
+            with_secret("127.0.0.1", Some(&"a".repeat(SECRET_PATH_LENGTH_MAX)))
+                .validate_secret_path()
+                .is_ok()
+        );
+        for (case, bad) in ["", "a#b", "a?b", "a/b", "a%b", "a b", "é"]
+            .iter()
+            .enumerate()
+        {
+            assert!(
+                with_secret("127.0.0.1", Some(bad))
+                    .validate_secret_path()
+                    .is_err(),
+                "bad secret #{case}"
+            );
+        }
+        assert!(
+            with_secret("127.0.0.1", Some(&"a".repeat(SECRET_PATH_LENGTH_MAX + 1)))
+                .validate_secret_path()
+                .is_err()
+        );
     }
 }
