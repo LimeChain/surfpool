@@ -15,7 +15,7 @@ Protocols that are natively supported by Surfpool will have their IDLs included 
 **Currently supported protocols:**
 - **Pyth v2** - Price oracle with a price feed template for the Pyth Core receiver (`pyth-price-feed-v2`) and one for the Pyth Core Compatible receiver (`pyth-core-compatible-price-feed-v2`); both keep the price they write published. See [protocols/pyth/README.md](./protocols/pyth/README.md)
 - **Chainlink** - Data feeds of the Store program, with a template for a feed's latest round. See [protocols/chainlink/README.md](./protocols/chainlink/README.md)
-- **Jupiter v6** - DEX aggregator with TokenLedger manipulation template
+- **Jupiter v6** - DEX aggregator with TokenLedger manipulation template. See [protocols/jupiter/README.md](./protocols/jupiter/README.md)
 - **Kamino** – Lending (v1.27.0), Scope oracle, Farms, Swap/LIMO, Earn vaults and Liquidity, across six programs. See [protocols/kamino/README.md](./protocols/kamino/README.md)
 - **BisonFi v3** – Proprietary market maker with price, depth and spread templates; its quote and market tick are kept alive. See [protocols/bisonfi/README.md](./protocols/bisonfi/README.md)
 - **Pump v1** - Bonding curve launchpad with curve reserve and global config override templates
@@ -31,6 +31,7 @@ Protocols that are natively supported by Surfpool will have their IDLs included 
 - **Meteora DLMM / DAMM v2** - Dynamic liquidity market maker and constant-product pools, with by-address pool templates covering price, status, and fees. See [protocols/meteora/README.md](./protocols/meteora/README.md)
 - **Raydium AMM v4 / CLMM / CPMM** - Classic constant-product pools, concentrated-liquidity pools and CP-Swap pools, with pool state, fees, and swap stats override templates. See [protocols/raydium/README.md](./protocols/raydium/README.md)
 - **PancakeSwap CLMM (Solana)** - Concentrated liquidity AMM, a fork of Raydium CLMM with identical account layouts. See [protocols/pancakeswap/README.md](./protocols/pancakeswap/README.md)
+- **Jupiter Perps** - Perpetuals exchange and JLP pool with oracle price, custody risk, borrow rate, accrued borrow fee, trading fee, pool limit, pool fee, position and position totals templates, across the Perps and Doves programs; an overridden oracle price stays published. See [protocols/jupiter/README.md](./protocols/jupiter/README.md)
 
 For custom protocols, an IDL can be registered at runtime using the [`surfnet_registerIdl`](https://docs.surfpool.run/rpc/cheatcodes#surfnet-registeridl) RPC cheatcode.
 

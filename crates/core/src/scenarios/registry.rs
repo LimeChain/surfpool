@@ -114,6 +114,17 @@ pub const PHOENIX_ETERNAL_IDL_CONTENT: &str =
 pub const PHOENIX_ETERNAL_OVERRIDES_CONTENT: &str =
     include_str!("./protocols/phoenix-eternal/v1/overrides.yaml");
 
+pub const JUPITER_PERPS_IDL_CONTENT: &str = include_str!("./protocols/jupiter/perps/v1/idl.json");
+pub const JUPITER_PERPS_OVERRIDES_CONTENT: &str =
+    include_str!("./protocols/jupiter/perps/v1/overrides.yaml");
+
+pub const JUPITER_PERPS_DOVES_IDL_CONTENT: &str =
+    include_str!("./protocols/jupiter/doves/v1/idl.json");
+pub const JUPITER_PERPS_DOVES_OVERRIDES_CONTENT: &str =
+    include_str!("./protocols/jupiter/doves/v1/overrides.yaml");
+pub const JUPITER_PERPS_DOVES_KEEP_ALIVE_CONTENT: &str =
+    include_str!("./protocols/jupiter/doves/v1/keep-alive.yaml");
+
 pub const OPENBOOK_V2_IDL_CONTENT: &str = include_str!("./protocols/openbook/v2/idl.json");
 pub const OPENBOOK_V2_OVERRIDES_CONTENT: &str =
     include_str!("./protocols/openbook/v2/overrides.yaml");
@@ -188,6 +199,7 @@ impl TemplateRegistry {
         default.load_spl_token_overrides();
         default.load_pump_overrides();
         default.load_phoenix_overrides();
+        default.load_jupiter_perps_overrides();
         default.load_openbook_overrides();
         default.load_pancakeswap_overrides();
         if let Err(e) = default.check_keep_alive_imports() {
@@ -432,6 +444,25 @@ impl TemplateRegistry {
             PHOENIX_ETERNAL_IDL_CONTENT,
             PHOENIX_ETERNAL_OVERRIDES_CONTENT,
             "phoenix-eternal",
+        );
+    }
+
+    pub fn load_jupiter_perps_overrides(&mut self) {
+        self.load_protocol_overrides(
+            JUPITER_PERPS_IDL_CONTENT,
+            JUPITER_PERPS_OVERRIDES_CONTENT,
+            "jupiter-perps",
+        );
+        self.load_protocol_overrides(
+            JUPITER_PERPS_DOVES_IDL_CONTENT,
+            JUPITER_PERPS_DOVES_OVERRIDES_CONTENT,
+            "jupiter-perps-doves",
+        );
+        let idl = serde_json::from_str(JUPITER_PERPS_DOVES_IDL_CONTENT).expect("doves idl");
+        self.load_keep_alive(
+            Some(idl),
+            JUPITER_PERPS_DOVES_KEEP_ALIVE_CONTENT,
+            "jupiter-perps-doves",
         );
     }
 
@@ -963,11 +994,11 @@ templates:
         // + Kamino (Lend 17, Scope 3, Farms 5, Swap 2, Vault 5, Liquidity 4 = 36)
         // + Whirlpool (2) + SPL Token (2) + Pump (2) + PumpSwap (3) + GoonFi (4) + HumidiFi (3)
         // + SolFi (4) + BisonFi (3) + Phoenix Eternal (22) + OpenBook v2 (2)
-        // + PancakeSwap CLMM (2) = 100
+        // + PancakeSwap CLMM (2) + Jupiter Perps (8) + Doves (1) = 109
         assert_eq!(
             registry.count(),
-            100,
-            "Registry should load 100 templates total"
+            109,
+            "Registry should load 109 templates total"
         );
 
         assert!(registry.contains("pyth-price-feed-v2"));
@@ -1097,6 +1128,16 @@ templates:
         assert!(registry.contains("openbook-v2-open-orders"));
         assert!(registry.contains("pancakeswap-clmm-pool-state"));
         assert!(registry.contains("pancakeswap-clmm-amm-config"));
+
+        assert!(registry.contains("jupiter-perps-custody-risk"));
+        assert!(registry.contains("jupiter-perps-custody-borrow-rate"));
+        assert!(registry.contains("jupiter-perps-custody-fees"));
+        assert!(registry.contains("jupiter-perps-pool-limits"));
+        assert!(registry.contains("jupiter-perps-pool-fees"));
+        assert!(registry.contains("jupiter-perps-custody-borrow-fee"));
+        assert!(registry.contains("jupiter-perps-position"));
+        assert!(registry.contains("jupiter-perps-position-totals"));
+        assert!(registry.contains("jupiter-perps-doves-price"));
     }
 
     #[test]
@@ -1410,6 +1451,21 @@ templates:
     #[test]
     fn the_bundled_registry_resolves_every_keep_alive_import() {
         TemplateRegistry::new().check_keep_alive_imports().unwrap();
+    }
+
+    #[test]
+    fn doves_price_keeps_its_feed_published() {
+        let registry = TemplateRegistry::new();
+        let template = registry.get("jupiter-perps-doves-price").unwrap();
+        let [import] = template.keep_alive.as_slice() else {
+            panic!("jupiter-perps-doves-price must keep its feed published");
+        };
+        assert_eq!(import.template, "jupiter-perps-doves-publication");
+        assert_eq!(import.address, KeepAliveAddress::Override);
+        assert_eq!(
+            import.values,
+            HashMap::from([("timestamp".to_string(), serde_json::json!("$unix_s"))])
+        );
     }
 
     #[test]
@@ -1743,6 +1799,17 @@ templates: []
             2,
             "Should have 2 PancakeSwap templates"
         );
+
+        assert_eq!(
+            registry.by_protocol("jupiter-perps").len(),
+            8,
+            "Should have 8 Jupiter Perps templates"
+        );
+        assert_eq!(
+            registry.by_protocol("jupiter-perps-doves").len(),
+            1,
+            "Should have 1 Doves template"
+        );
     }
 
     #[test]
@@ -1752,8 +1819,8 @@ templates: []
         let oracle_templates = registry.by_tags(&[vec!["oracle".to_string()]].concat());
         assert_eq!(
             oracle_templates.len(),
-            8,
-            "Should find 8 oracle templates (2 Pyth + Chainlink + 3 Kamino Scope + 1 GoonFi + 1 SolFi)"
+            9,
+            "Should find 9 oracle templates (2 Pyth + Chainlink + 3 Kamino Scope + 1 GoonFi + 1 SolFi + Doves)"
         );
 
         let rewards_templates = registry.by_tags(&[vec!["rewards".to_string()]].concat());
