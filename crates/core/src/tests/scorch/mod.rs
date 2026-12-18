@@ -1942,7 +1942,9 @@ async fn scorch_ladder_walks_its_side_in_record_order() {
     };
     let cap = word(&base.pair, PAIR_LADDER + 13);
     let wide = sized(&base, &[(tier_key(2, "spread"), json!(100_000))]);
-    let capped = sized(&wide, &[(tier_key(0, "cap"), json!(cap / 8))]);
+    // Ladder sizes are USD x 10^10 per size unit; half the trade spills past the first tier.
+    let half_trade = (base.trade_usd() / 2.0 * 1e10) as u64 * word(&base.oracle, SIZE_UNIT);
+    let capped = sized(&wide, &[(tier_key(0, "cap"), json!(half_trade))]);
     let thin = sized(&base, &[(tier_key(0, "remaining"), json!(cap / 2))]);
     let zeroed = |k| TIER_FIELDS.map(|f| (tier_key(k, f), json!(0)));
     let other = sized(
