@@ -81,6 +81,8 @@ pub const KAMINO_LIQUIDITY_IDL_CONTENT: &str =
 pub const KAMINO_LIQUIDITY_OVERRIDES_CONTENT: &str =
     include_str!("./protocols/kamino/liquidity/v1/overrides.yaml");
 
+pub const SAVE_OVERRIDES_CONTENT: &str = include_str!("./protocols/save/v2/overrides.yaml");
+
 pub const GOONFI_ORACLE_OVERRIDES_CONTENT: &str =
     include_str!("./protocols/goonfi/v2/oracle-overrides.yaml");
 pub const GOONFI_MARKET_OVERRIDES_CONTENT: &str =
@@ -180,6 +182,7 @@ impl TemplateRegistry {
         default.load_raydium_overrides();
         default.load_meteora_overrides();
         default.load_kamino_overrides();
+        default.load_save_overrides();
         default.load_goonfi_overrides();
         default.load_humidifi_overrides();
         default.load_solfi_overrides();
@@ -357,6 +360,10 @@ impl TemplateRegistry {
     pub fn load_bisonfi_overrides(&mut self) {
         self.load_raw_layout_overrides(BISONFI_OVERRIDES_CONTENT, "bisonfi");
         self.load_keep_alive(None, BISONFI_KEEP_ALIVE_CONTENT, "bisonfi");
+    }
+
+    pub fn load_save_overrides(&mut self) {
+        self.load_raw_layout_overrides(SAVE_OVERRIDES_CONTENT, "save");
     }
 
     pub fn load_kamino_overrides(&mut self) {
@@ -630,6 +637,26 @@ templates:
             templates[1].llm_context.as_deref(),
             Some("Shared lookup.\n")
         );
+    }
+
+    #[test]
+    fn save_templates_require_caller_selected_accounts() {
+        let registry = TemplateRegistry::new();
+        let templates = registry.by_protocol("Save");
+        assert_eq!(templates.len(), 6);
+        for template in templates {
+            assert_eq!(
+                template.address,
+                AccountAddress::Pubkey(String::new()),
+                "{} must require an explicit target account",
+                template.id
+            );
+            assert!(
+                template.constants.is_empty(),
+                "{} must not embed a backend account catalog",
+                template.id
+            );
+        }
     }
 
     #[test]
@@ -963,11 +990,11 @@ templates:
         // + Kamino (Lend 17, Scope 3, Farms 5, Swap 2, Vault 5, Liquidity 4 = 36)
         // + Whirlpool (2) + SPL Token (2) + Pump (2) + PumpSwap (3) + GoonFi (4) + HumidiFi (3)
         // + SolFi (4) + BisonFi (3) + Phoenix Eternal (22) + OpenBook v2 (2)
-        // + PancakeSwap CLMM (2) = 100
+        // + PancakeSwap CLMM (2) + Save (6) = 106
         assert_eq!(
             registry.count(),
-            100,
-            "Registry should load 100 templates total"
+            106,
+            "Registry should load 106 templates total"
         );
 
         assert!(registry.contains("pyth-price-feed-v2"));
@@ -1097,6 +1124,13 @@ templates:
         assert!(registry.contains("openbook-v2-open-orders"));
         assert!(registry.contains("pancakeswap-clmm-pool-state"));
         assert!(registry.contains("pancakeswap-clmm-amm-config"));
+
+        assert!(registry.contains("save-reserve-risk"));
+        assert!(registry.contains("save-reserve-rates"));
+        assert!(registry.contains("save-reserve-limits"));
+        assert!(registry.contains("save-reserve-liquidity"));
+        assert!(registry.contains("save-obligation-position"));
+        assert!(registry.contains("save-obligation-owner"));
     }
 
     #[test]
