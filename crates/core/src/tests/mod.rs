@@ -20,6 +20,8 @@ pub mod protocols;
 #[cfg(feature = "integration-tests")]
 pub mod pump;
 pub mod scenario_scripts;
+#[cfg(feature = "integration-tests")]
+pub mod scorch;
 pub mod simnet_events;
 #[cfg(feature = "integration-tests")]
 pub mod solfi;

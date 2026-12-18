@@ -1,0 +1,26 @@
+protocol: Scorch
+version: v1
+account_type: Oracle
+raw_layout: true
+
+templates:
+  - id: scorch-oracle-publication
+    name: Oracle publication
+    description: The maker republishing every asset's price entry
+    idl_account_name: Oracle
+    address:
+      type: pubkey
+    properties:
+      - path: slot
+        offset: 226
+        encoding: { u64_strided: { count: 96, stride: 32 } }
+        description: >-
+          Slot each of the oracle's 96 asset entries was published in. A swap refuses an entry whose
+          age in slots times the oracle's slot factor (200) exceeds the age limit at byte 10 of the
+          token's and the pair's accounts (600 on live accounts, so 3 slots), with custom error 5460.
+      - path: publication_time_ms
+        offset: 234
+        encoding: { u64_xor_strided: { count: 96, stride: 32, mask: 1758633482134 } }
+        description: >-
+          Unix milliseconds each entry was published at, XOR-masked. A swap refuses an entry more
+          than 3000 ms from the Clock, either way, with custom error 5464.

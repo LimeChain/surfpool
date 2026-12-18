@@ -31,6 +31,9 @@ Protocols that are natively supported by Surfpool will have their IDLs included 
 - **Meteora DLMM / DAMM v2** - Dynamic liquidity market maker and constant-product pools, with by-address pool templates covering price, status, and fees. See [protocols/meteora/README.md](./protocols/meteora/README.md)
 - **Raydium AMM v4 / CLMM / CPMM** - Classic constant-product pools, concentrated-liquidity pools and CP-Swap pools, with pool state, fees, and swap stats override templates. See [protocols/raydium/README.md](./protocols/raydium/README.md)
 - **PancakeSwap CLMM (Solana)** - Concentrated liquidity AMM, a fork of Raydium CLMM with identical account layouts. See [protocols/pancakeswap/README.md](./protocols/pancakeswap/README.md)
+- **Scorch v1** - Proprietary market maker run by two programs (no published IDL), with oracle price,
+  asset and pair spread, asset and pair size-impact, price band, asset and pair status and
+  vault-inventory templates; its oracle's price entries are kept alive. See [protocols/scorch/v1/README.md](./protocols/scorch/v1/README.md)
 
 For custom protocols, an IDL can be registered at runtime using the [`surfnet_registerIdl`](https://docs.surfpool.run/rpc/cheatcodes#surfnet-registeridl) RPC cheatcode.
 
@@ -156,6 +159,17 @@ bounds-checked against the account data available at runtime, while the selected
 caller's responsibility. This permits compatible accounts with additional trailing data and layouts
 that remain valid across program upgrades. Large integers that exceed `u64` should be supplied as
 decimal strings so JSON parsing cannot lose precision.
+
+A field that repeats in fixed-size records, one per market or asset, takes an `index`. Its path holds
+one number, written `0`, and an override picks a record by replacing it: `prices.7.price` writes at
+`offset + 7 × stride`. A record of `count` or more is refused.
+
+```yaml
+      - path: prices.0.price
+        offset: 210
+        index: { count: 96, stride: 32 }
+        encoding: { u64_xor: { mask: 13710777368182910147 } }
+```
 
 Each collection uses exactly one write model: an IDL-backed collection cannot set
 `raw_layout: true`, and an IDL-less collection must set it. Raw-layout collections are currently
