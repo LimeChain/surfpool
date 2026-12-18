@@ -1350,7 +1350,7 @@ async fn price_overrides_keep_their_feeds_published_at_the_clock() {
 
     let btc_feed = graph.feed_of(custody_address(BTC_MINT));
     let mut aging = price_override(btc_feed, u64_at(graph.data(&btc_feed), feed::PRICE));
-    aging.keep_alive = Some(vec![]);
+    aging.keep_alive = Some(json!([]));
     play(&locker, vec![aging]).await;
     let stopped_at = timestamp(&btc_feed);
     travel(&locker, now + DAY + 20).await;
