@@ -203,8 +203,9 @@ fees.tax_bps: 0                           # no weight tax: every deposit pays ex
 ```
 
 `fees.swap_bps` is the base fee on swaps that involve a non-stable token, and `fees.stable_swap_bps`
-on swaps between two stablecoins. A non-stable custody multiplies its swap fee by
-`1 + external_swap_fee_multiplier_bps / 10^4`. The weight tax (`fees.tax_bps`,
+on swaps between two stablecoins. Either is multiplied by `1 + m / 10^4`, where `m` is the larger
+`external_swap_fee_multiplier_bps` of the swap's two custodies. Stablecoin custodies carry one too,
+so a stable swap can cost more than `fees.stable_swap_bps`. The weight tax (`fees.tax_bps`,
 `fees.stable_swap_tax_bps`) raises the fee of a deposit or swap that moves a token further from its
 target weight and lowers it, never below 0, for one that moves it back.
 `getAddLiquidityAmountAndFee2` and `getRemoveLiquidityAmountAndFee2` return the fee in BPS.

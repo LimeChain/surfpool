@@ -233,10 +233,12 @@ templates:
       drops earlier local changes. Every field is in BPS (10000 = 100%).
 
       - fees.add_remove_liquidity_bps: base fee on JLP deposits and withdrawals.
-      - fees.swap_bps: base fee on swaps that involve a non-stable token. That token's custody
-        multiplies the swap fee by 1 + its external_swap_fee_multiplier_bps / 10000, so at
-        20000 a swap pays three times the fee.
+      - fees.swap_bps: base fee on swaps that involve a non-stable token.
       - fees.stable_swap_bps: base fee on swaps between two stablecoins.
+      - Both swap fees are multiplied by 1 + m / 10000, where m is the larger
+        external_swap_fee_multiplier_bps of the swap's two custodies, stablecoins included: at
+        m = 20000 a swap pays three times its base fee. Read both custodies' m before you pick a
+        base fee for an exact swap fee.
       - fees.tax_bps and fees.stable_swap_tax_bps: the weight tax. A deposit or swap that moves
         a token further from its target weight (the custody's target_ratio_bps of the pool)
         pays more than the base fee, one that moves it back pays less, never below 0. At 0

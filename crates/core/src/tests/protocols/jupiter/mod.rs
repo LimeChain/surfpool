@@ -1498,10 +1498,11 @@ async fn pool_limits_and_switches_refuse_a_deposit() {
     }
 }
 
-/// With both weight taxes at 0, deposits and withdrawals pay `fees.add_remove_liquidity_bps`,
-/// swaps with a non-stable token `fees.swap_bps x (1 + external_swap_fee_multiplier_bps / 10^4)` of
-/// that token's custody, and stable swaps `fees.stable_swap_bps`. A real deposit pays what its
-/// quote said. A weight tax moves deposit and stable swap fees off their base.
+/// With both weight taxes at 0, deposits and withdrawals pay `fees.add_remove_liquidity_bps`, and
+/// swaps `fees.swap_bps`, or `fees.stable_swap_bps` between two stablecoins, times `1 + m / 10^4`:
+/// `m` is the larger `external_swap_fee_multiplier_bps` of the two custodies, a stablecoin's too. A
+/// real deposit pays what its quote said. A weight tax moves deposit and stable swap fees off their
+/// base.
 #[tokio::test(flavor = "multi_thread")]
 async fn pool_fees_set_deposit_withdrawal_and_swap_fees() {
     const DEPOSIT: u64 = 10_000_000_000;
@@ -1511,8 +1512,7 @@ async fn pool_fees_set_deposit_withdrawal_and_swap_fees() {
     let raised = |field: &str| amount(&pool["fees"], field) + 100;
     let liquidity_bps = raised("add_remove_liquidity_bps");
     let (swap_bps, stable_bps) = (raised("swap_bps"), raised("stable_swap_bps"));
-    let sol = graph.data(&custody_address(SOL_MINT));
-    let multiplier = BPS as u64 + u64_at(sol, custody::EXTERNAL_SWAP_FEE_MULTIPLIER_BPS);
+    let at = custody::EXTERNAL_SWAP_FEE_MULTIPLIER_BPS;
     // The test reads fees, so the pool limits must not refuse a swap that moves a token past its
     // live target weight.
     let any_weight = json!({ "limit.token_weightage_buffer_bps": "100000" });
@@ -1531,6 +1531,10 @@ async fn pool_fees_set_deposit_withdrawal_and_swap_fees() {
     });
     let locker = perps_vm(&graph).await;
     play(&locker, fees(untaxed)).await;
+    let multiplier = |mint: Pubkey| u64_at(&account(&locker, &custody_address(mint)).data, at);
+    let swap_fee_bps = |base: u64, from: Pubkey, to: Pubkey| {
+        base * (BPS as u64 + multiplier(from).max(multiplier(to))) / BPS as u64
+    };
 
     let named = [("custody", custody_address(USDC_MINT))];
     let params = json!({ "lp_amount_in": 10_000_000 });
@@ -1549,12 +1553,21 @@ async fn pool_fees_set_deposit_withdrawal_and_swap_fees() {
     let minted = token_amount(&locker, wallet.2);
     assert_eq!(minted, amount(&quoted, "amount"), "JLP minted");
     let to_sol = swap_fee(&locker, &graph, USDC_MINT, SOL_MINT, SWAP_USD);
-    assert_eq!(to_sol, swap_bps * multiplier / BPS as u64, "USDC to SOL");
+    let usdc_to_sol = swap_fee_bps(swap_bps, USDC_MINT, SOL_MINT);
+    assert_eq!(to_sol, usdc_to_sol, "USDC to SOL");
     let stable_swaps = || {
         [(USDC_MINT, JUPUSD_MINT), (JUPUSD_MINT, USDC_MINT)]
             .map(|(from, to)| swap_fee(&locker, &graph, from, to, SWAP_USD))
     };
-    assert_eq!(stable_swaps(), [stable_bps; 2], "USDC and JupUSD swaps");
+    let stable_fee = swap_fee_bps(stable_bps, USDC_MINT, JUPUSD_MINT);
+    assert_eq!(stable_swaps(), [stable_fee; 2], "USDC and JupUSD swaps");
+    // Without USDC's own multiplier both directions still pay JupUSD's.
+    let usdc = custody_address(USDC_MINT);
+    let mut unmultiplied = account(&locker, &usdc);
+    unmultiplied.data[at..at + 8].copy_from_slice(&0u64.to_le_bytes());
+    set_account(&locker, usdc, unmultiplied);
+    let stable_fee = swap_fee_bps(stable_bps, USDC_MINT, JUPUSD_MINT);
+    assert_eq!(stable_swaps(), [stable_fee; 2], "USDC without a multiplier");
 
     let taxed = json!({ "fees.tax_bps": 1_000, "fees.stable_swap_tax_bps": 1_000 });
     play(&locker, fees(taxed)).await;
@@ -1566,7 +1579,7 @@ async fn pool_fees_set_deposit_withdrawal_and_swap_fees() {
     let moved = taxed.iter().any(|bps| *bps != liquidity_bps);
     assert!(moved, "taxed deposits: {taxed:?}");
     let swapped = stable_swaps();
-    let moved = swapped.iter().any(|bps| *bps != stable_bps);
+    let moved = swapped.iter().any(|bps| *bps != stable_fee);
     assert!(moved, "taxed USDC and JupUSD swaps: {swapped:?}");
 }
 
