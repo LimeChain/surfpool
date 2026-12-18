@@ -451,7 +451,7 @@ pub struct OverrideTemplate {
     pub name: String,
     /// Description of what this template does
     pub description: String,
-    /// Protocol this template is for (e.g., "Pyth", "Switchboard")
+    /// Protocol this template is for (e.g., "Pyth", "Chainlink")
     pub protocol: String,
     /// IDL for the account structure - defines all available fields and types.
     ///
@@ -598,6 +598,14 @@ pub struct OverrideInstance {
     #[serde(default)]
     #[cfg_attr(feature = "ts-bindings", ts(as = "Option<bool>", optional))]
     pub fetch_before_use: bool,
+    /// Keep-alive for the account this override writes. Absent, the template's keep-alive applies;
+    /// `[]` turns it off. Only `[]` is supported: any other value acts as if the field were absent.
+    #[schemars(
+        description = "Optional. Omit it to keep the template's keep-alive. [] turns keep-alive off for the account this override writes, from this slot on, including keep-alive that earlier overrides started. Only [] is supported; any other value acts as if the field were absent"
+    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-bindings", ts(type = "unknown", optional))]
+    pub keep_alive: Option<serde_json::Value>,
     /// Account address to override - use pubkey for known addresses or pda for derived addresses
     #[schemars(
         description = "Account address: either {\"pubkey\": \"base58_address\"} or {\"pda\": {\"programId\": \"...\", \"seeds\": [...]}}"
@@ -615,8 +623,17 @@ impl OverrideInstance {
             label: None,
             enabled: true,
             fetch_before_use: false,
+            keep_alive: None,
             account,
         }
+    }
+
+    /// Whether this override turns keep-alive off for the account it writes.
+    pub fn turns_keep_alive_off(&self) -> bool {
+        self.keep_alive
+            .as_ref()
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(Vec::is_empty)
     }
 
     pub fn with_values(mut self, values: HashMap<String, serde_json::Value>) -> Self {
@@ -656,6 +673,16 @@ pub struct Scenario {
         description = "Array of string tags for categorization (e.g., ['liquidation', 'arbitrage'])"
     )]
     pub tags: Vec<String>,
+    /// Scripts that run while the scenario plays, each over its own interval of slots.
+    #[schemars(
+        description = "Optional Lua scripts called once per slot, which read the chain and queue overrides. Leave this out unless the scenario must react to what transactions do: fixed changes belong in `overrides`."
+    )]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        feature = "ts-bindings",
+        ts(as = "Option<Vec<ScenarioScript>>", optional)
+    )]
+    pub scripts: Vec<ScenarioScript>,
 }
 
 impl Scenario {
@@ -666,6 +693,7 @@ impl Scenario {
             description,
             overrides: Vec::new(),
             tags: Vec::new(),
+            scripts: Vec::new(),
         }
     }
 
@@ -685,6 +713,47 @@ impl Scenario {
             .filter(|o| o.enabled && o.scenario_relative_slot == slot)
             .collect()
     }
+}
+
+/// A script of a [`Scenario`]: Lua source whose `on_slot(ctx)` function runs once per slot, after
+/// the slot's block is confirmed and before the slot's scheduled overrides are applied. Unlike
+/// the scenario's overrides, which are fixed when it is registered, a script reads the chain as
+/// transactions left it and decides what to override.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS), ts(export))]
+pub struct ScenarioScript {
+    /// Unique identifier; a script registered with an id already in use replaces that script.
+    #[schemars(description = "Unique identifier; a script with an id already in use replaces it")]
+    pub id: String,
+    /// Human-readable name
+    pub name: String,
+    /// Lua 5.4 source defining a global `on_slot(ctx)` function.
+    pub source: String,
+    /// Seed of the script's `ctx.random()`, 0 without one. The same seed, source and chain give
+    /// the same run.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-bindings", ts(type = "number | bigint", optional))]
+    pub seed: Option<u64>,
+    /// The most Lua VM instructions one `on_slot` call may run before it is stopped.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-bindings", ts(type = "number | bigint", optional))]
+    pub instruction_limit: Option<u64>,
+    /// The first slot the script is called at, counted from the scenario's base slot as an
+    /// override's `scenarioRelativeSlot` is. Without it, the slot after the base slot.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-bindings", ts(type = "number | bigint", optional))]
+    pub active_from: Option<Slot>,
+    /// The slot the script stops at, counted the same way: it is called at slots before this
+    /// one, then removed. Without it, the script runs until it is unregistered.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-bindings", ts(type = "number | bigint", optional))]
+    pub active_until: Option<Slot>,
+    /// Call the script every this many slots, starting at its first active slot. Without it,
+    /// every slot.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-bindings", ts(type = "number | bigint", optional))]
+    pub every: Option<Slot>,
 }
 
 /// Configuration for scenario execution
@@ -2991,6 +3060,47 @@ templates:
             assert_eq!(
                 Property::try_from(yaml),
                 Err(format!("property 'value': {error}"))
+            );
+        }
+    }
+
+    #[test]
+    fn keep_alive_is_absent_unless_given() {
+        let instance = |keep_alive: Option<serde_json::Value>| {
+            let mut value = json!({
+                "id": "o", "templateId": "t", "values": {}, "scenarioRelativeSlot": 0,
+                "enabled": true, "account": { "pubkey": "11111111111111111111111111111111" }
+            });
+            if let Some(keep_alive) = keep_alive {
+                value["keepAlive"] = keep_alive;
+            }
+            serde_json::from_value::<super::OverrideInstance>(value).unwrap()
+        };
+
+        let absent = instance(None);
+        assert_eq!(absent.keep_alive, None);
+        assert!(
+            serde_json::to_value(&absent)
+                .unwrap()
+                .get("keepAlive")
+                .is_none()
+        );
+
+        let off = instance(Some(json!([])));
+        assert!(off.turns_keep_alive_off());
+        assert_eq!(serde_json::to_value(&off).unwrap()["keepAlive"], json!([]));
+
+        assert!(!absent.turns_keep_alive_off());
+        for unsupported in [
+            json!(null),
+            json!(false),
+            json!({}),
+            json!("off"),
+            json!([{}]),
+        ] {
+            assert!(
+                !instance(Some(unsupported.clone())).turns_keep_alive_off(),
+                "{unsupported} must act as if the field were absent"
             );
         }
     }

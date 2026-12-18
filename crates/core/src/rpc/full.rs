@@ -1,10 +1,17 @@
-use std::str::FromStr;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    str::FromStr,
+};
 
 use itertools::Itertools;
 use jsonrpc_core::{BoxFuture, Error, Result};
 use jsonrpc_derive::rpc;
-use litesvm::types::TransactionMetadata;
-use solana_account_decoder::UiAccount;
+use litesvm::types::{FailedTransactionMetadata, SimulatedTransactionInfo, TransactionMetadata};
+use solana_account::ReadableAccount;
+use solana_account_decoder::{
+    UiAccount, parse_account_data::SplTokenAdditionalDataV2,
+    parse_token::token_amount_to_ui_amount_v3,
+};
 use solana_client::{
     rpc_config::{
         RpcAccountInfoConfig, RpcBlockConfig, RpcBlocksConfigWrapper, RpcContextConfig,
@@ -22,6 +29,7 @@ use solana_clock::{Slot, UnixTimestamp};
 use solana_commitment_config::{CommitmentConfig, CommitmentLevel};
 use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_message::{AccountKeys, VersionedMessage, compiled_instruction::CompiledInstruction};
+use solana_program_pack::Pack;
 use solana_pubkey::Pubkey;
 use solana_rpc_client_api::response::Response as RpcResponse;
 use solana_sdk_ids::compute_budget;
@@ -30,9 +38,11 @@ use solana_transaction::versioned::VersionedTransaction;
 use solana_transaction_error::TransactionError;
 use solana_transaction_status::{
     EncodedConfirmedTransactionWithStatusMeta, EncodedTransactionWithStatusMeta,
-    TransactionBinaryEncoding, TransactionConfirmationStatus, TransactionStatus, UiConfirmedBlock,
-    UiTransactionEncoding, map_inner_instructions, parse_ui_inner_instructions,
+    TransactionBinaryEncoding, TransactionConfirmationStatus, TransactionStatus,
+    TransactionTokenBalance, UiConfirmedBlock, UiLoadedAddresses, UiTransactionEncoding,
+    UiTransactionTokenBalance, map_inner_instructions, parse_ui_inner_instructions,
 };
+use spl_token_2022_interface::extension::StateWithExtensions;
 use surfpool_types::{
     SerialVmMutationResult, SerialVmMutationTask, SimnetCommand, TransactionStatusEvent,
 };
@@ -40,15 +50,17 @@ use surfpool_types::{
 use super::{
     RunloopContext, State, SurfnetRpcContext,
     utils::{
-        decode_and_deserialize, decode_rpc_versioned_transaction, into_versioned_transaction,
-        verify_and_parse_signatures_for_address_params, verify_pubkey,
+        MAX_GET_INFLATION_REWARD_ADDRESSES, MAX_GET_SIGNATURE_STATUSES_QUERY_ITEMS,
+        MAX_PRIORITIZATION_FEE_ACCOUNTS, decode_and_deserialize, decode_rpc_versioned_transaction,
+        into_versioned_transaction, verify_and_parse_signatures_for_address_params,
+        verify_input_count, verify_pubkey,
     },
 };
 use crate::{
     SURFPOOL_IDENTITY_PUBKEY,
     error::{SurfpoolError, SurfpoolResult},
     rpc::utils::{adjust_default_transaction_config, get_default_transaction_config},
-    surfnet::GetTransactionResult,
+    surfnet::{GetTransactionResult, svm::SurfnetSvm},
     types::{SurfnetTransactionStatus, surfpool_tx_metadata_to_litesvm_tx_metadata},
 };
 
@@ -1531,6 +1543,7 @@ impl Full for SurfpoolFullRpc {
         config: Option<RpcEpochConfig>,
     ) -> BoxFuture<Result<Vec<Option<RpcInflationReward>>>> {
         Box::pin(async move {
+            verify_input_count(address_strs.len(), MAX_GET_INFLATION_REWARD_ADDRESSES)?;
             let svm_locker = meta.get_svm_locker()?;
 
             let current_epoch = svm_locker.get_epoch_info().epoch;
@@ -1577,10 +1590,15 @@ impl Full for SurfpoolFullRpc {
             let to_socket = |port: u16| -> Option<std::net::SocketAddr> {
                 format!("{}:{}", config.bind_host, port).parse().ok()
             };
+            // A surfnet with a secret path runs no TPU QUIC server.
+            let tpu_quic = match config.secret_path {
+                Some(_) => None,
+                None => to_socket(config.tpu_quic_port),
+            };
             (
                 to_socket(config.gossip_port),
                 to_socket(config.tpu_port),
-                to_socket(config.tpu_quic_port),
+                tpu_quic,
                 to_socket(config.bind_port),
                 to_socket(config.ws_port),
             )
@@ -1634,6 +1652,11 @@ impl Full for SurfpoolFullRpc {
         signature_strs: Vec<String>,
         config: Option<RpcSignatureStatusConfig>,
     ) -> BoxFuture<Result<RpcResponse<Vec<Option<TransactionStatus>>>>> {
+        if let Err(e) =
+            verify_input_count(signature_strs.len(), MAX_GET_SIGNATURE_STATUSES_QUERY_ITEMS)
+        {
+            return e.into();
+        }
         let search_transaction_history = config
             .map(|config| config.search_transaction_history)
             .unwrap_or(false);
@@ -1998,11 +2021,14 @@ impl Full for SurfpoolFullRpc {
                 .await?;
 
             // Convert TransactionLoadedAddresses to LoadedAddresses before it gets consumed
-            let loaded_addresses_data = loaded_addresses.as_ref().map(|la| la.loaded_addresses());
+            let loaded_addresses_data = loaded_addresses
+                .as_ref()
+                .map(|la| la.loaded_addresses())
+                .unwrap_or_default();
 
             // Like Agave's simulation bank: the context slot, the replacement blockhash and the
             // simulated state come from one guard, taken once the accounts are loaded.
-            let (read, replacement_blockhash, tx_message, simulation) = svm_locker
+            let (read, replacement_blockhash, tx_message, simulation, balances) = svm_locker
                 .with_svm_reader(|svm_reader| {
                     let read = svm_reader.read_slot(config.commitment, config.min_context_slot)?;
                     let replacement_blockhash = config.replace_recent_blockhash.then(|| {
@@ -2016,19 +2042,35 @@ impl Full for SurfpoolFullRpc {
                     });
                     // Clone the message before moving the transaction for result formatting
                     let tx_message = tx.message.clone();
+                    let before = transaction_pubkeys
+                        .iter()
+                        .map(|pubkey| {
+                            svm_reader
+                                .get_account(pubkey)
+                                .map(|account| account.as_ref().map(SimulationAccountSnapshot::new))
+                        })
+                        .collect::<SurfpoolResult<Vec<_>>>()?;
                     let simulation = svm_reader.simulate_transaction(tx, config.sig_verify);
+                    let balances = simulation_balances(
+                        svm_reader,
+                        &tx_message,
+                        &transaction_pubkeys,
+                        &before,
+                        &simulation,
+                    )?;
                     Ok::<_, jsonrpc_core::Error>((
                         read,
                         replacement_blockhash,
                         tx_message,
                         simulation,
+                        balances,
                     ))
                 })?;
             let loaded_accounts_data_size = match &simulation {
                 Ok(info) => info.meta.loaded_accounts_data_size,
                 Err(info) => info.meta.loaded_accounts_data_size,
             };
-            let value = match simulation {
+            let mut value = match simulation {
                 Ok(tx_info) => {
                     let mut accounts = None;
                     if let Some(observed_accounts) = config.accounts {
@@ -2060,7 +2102,7 @@ impl Full for SurfpoolFullRpc {
                         replacement_blockhash,
                         config.inner_instructions,
                         &tx_message,
-                        loaded_addresses_data.as_ref(),
+                        Some(&loaded_addresses_data),
                         Some(loaded_accounts_data_size),
                     )
                 }
@@ -2071,10 +2113,17 @@ impl Full for SurfpoolFullRpc {
                     replacement_blockhash,
                     config.inner_instructions,
                     &tx_message,
-                    loaded_addresses_data.as_ref(),
+                    Some(&loaded_addresses_data),
                     Some(loaded_accounts_data_size),
                 ),
             };
+
+            if let Some(balances) = balances {
+                value.pre_balances = Some(balances.pre);
+                value.post_balances = Some(balances.post);
+                value.pre_token_balances = Some(balances.pre_tokens);
+                value.post_token_balances = Some(balances.post_tokens);
+            }
 
             Ok(read.respond(value))
         })
@@ -2158,20 +2207,11 @@ impl Full for SurfpoolFullRpc {
         });
 
         const MAX_SLOT_RANGE: u64 = 500_000;
-        if let Some(end) = end_slot {
-            if end < start_slot {
-                // early return for invalid range
-                return Box::pin(async { Ok(vec![]) });
-            }
-            if end.saturating_sub(start_slot) > MAX_SLOT_RANGE {
-                return Box::pin(async move {
-                    Err(Error::invalid_params(format!(
-                        "Slot range too large. Maximum: {}, Requested: {}",
-                        MAX_SLOT_RANGE,
-                        end.saturating_sub(start_slot)
-                    )))
-                });
-            }
+        if let Some(end) = end_slot
+            && end < start_slot
+        {
+            // early return for invalid range
+            return Box::pin(async { Ok(vec![]) });
         }
 
         let SurfnetRpcContext {
@@ -2186,9 +2226,11 @@ impl Full for SurfpoolFullRpc {
             let committed_latest_slot = svm_locker
                 .read_slot(Some(commitment), config.min_context_slot)?
                 .slot();
+            // As in Agave, a missing end slot means the largest range allowed, and
+            // the range is checked after clamping it to the latest slot.
             let effective_end_slot = end_slot
-                .map(|end| end.min(committed_latest_slot))
-                .unwrap_or(committed_latest_slot);
+                .unwrap_or_else(|| start_slot.saturating_add(MAX_SLOT_RANGE))
+                .min(committed_latest_slot);
 
             if effective_end_slot.saturating_sub(start_slot) > MAX_SLOT_RANGE {
                 return Err(Error::invalid_params(format!(
@@ -2251,10 +2293,6 @@ impl Full for SurfpoolFullRpc {
             combined_slots.extend(local_slots);
             combined_slots.sort_unstable();
             combined_slots.dedup();
-
-            if combined_slots.len() > MAX_SLOT_RANGE as usize {
-                combined_slots.truncate(MAX_SLOT_RANGE as usize);
-            }
 
             Ok(combined_slots)
         })
@@ -2566,6 +2604,11 @@ impl Full for SurfpoolFullRpc {
         meta: Self::Metadata,
         pubkey_strs: Option<Vec<String>>,
     ) -> BoxFuture<Result<Vec<RpcPrioritizationFee>>> {
+        if let Some(strs) = &pubkey_strs
+            && let Err(e) = verify_input_count(strs.len(), MAX_PRIORITIZATION_FEE_ACCOUNTS)
+        {
+            return e.into();
+        }
         let pubkeys_filter = match pubkey_strs
             .map(|strs| {
                 strs.iter()
@@ -2633,56 +2676,290 @@ impl Full for SurfpoolFullRpc {
                 None
             }
 
-            let mut prioritization_fees = vec![];
+            let mut prioritization_fees = BTreeMap::<Slot, (u64, HashMap<Pubkey, u64>)>::new();
+
             for (slot, tx) in recent_transactions {
-                match tx {
-                    SurfnetTransactionStatus::Received => {}
-                    SurfnetTransactionStatus::Processed(data) => {
-                        let (status_meta, _) = data.as_ref();
-                        let tx = &status_meta.transaction;
+                let SurfnetTransactionStatus::Processed(data) = tx else {
+                    continue;
+                };
 
-                        // If the transaction has an ALT and includes a compute budget instruction,
-                        // the ALT accounts are included in the recent prioritization fees,
-                        // so we get _all_ the pubkeys from the message
-                        let loaded_addresses = svm_locker
-                            .get_loaded_addresses(&remote_ctx, &tx.message)
-                            .await?;
-                        let account_keys = svm_locker.get_pubkeys_from_message(
-                            &tx.message,
-                            loaded_addresses.as_ref().map(|l| l.all_loaded_addresses()),
-                        );
+                let (status_meta, _) = data.as_ref();
+                let tx = &status_meta.transaction;
 
-                        let instructions = tx.message.instructions();
+                // Program IDs cannot come from lookup tables, so static keys suffice
+                // even when a transaction's lookup tables are no longer available.
+                let static_account_keys = tx.message.static_account_keys();
 
-                        // Find all compute unit prices in the transaction's instructions
-                        let compute_unit_prices = instructions
+                // Transactions without an explicit CU price contribute zero.
+                let compute_unit_price = tx
+                    .message
+                    .instructions()
+                    .iter()
+                    .filter_map(|ix| get_compute_unit_price(ix.clone(), static_account_keys))
+                    .next_back()
+                    .unwrap_or(0);
+
+                // Every processed transaction contributes to the slot minimum,
+                // regardless of which accounts the caller requested.
+                let (slot_minimum, account_minimums) = prioritization_fees
+                    .entry(slot)
+                    .or_insert_with(|| (compute_unit_price, HashMap::new()));
+
+                *slot_minimum = (*slot_minimum).min(compute_unit_price);
+
+                let Some(requested_accounts) = pubkeys_filter.as_ref() else {
+                    continue;
+                };
+
+                let Ok(loaded_addresses) = svm_locker
+                    .get_loaded_addresses(&remote_ctx, &tx.message)
+                    .await
+                else {
+                    continue;
+                };
+
+                let account_keys = svm_locker.get_pubkeys_from_message(
+                    &tx.message,
+                    loaded_addresses.as_ref().map(|l| l.all_loaded_addresses()),
+                );
+
+                // Static accounts are followed by loaded writable addresses,
+                // then loaded readonly addresses in v0 messages.
+                let (static_count, loaded_writable_count) = match &tx.message {
+                    VersionedMessage::Legacy(message) => (message.account_keys.len(), 0),
+                    VersionedMessage::V0(message) => (
+                        message.account_keys.len(),
+                        message
+                            .address_table_lookups
                             .iter()
-                            .filter_map(|ix| get_compute_unit_price(ix.clone(), &account_keys))
-                            .collect::<Vec<_>>();
+                            .map(|lookup| lookup.writable_indexes.len())
+                            .sum::<usize>(),
+                    ),
+                    VersionedMessage::V1(message) => (message.account_keys.len(), 0),
+                };
 
-                        for compute_unit_price in compute_unit_prices {
-                            if let Some(pubkeys_filter) = &pubkeys_filter {
-                                // If none of the accounts involved in this transaction are in the filter,
-                                // we don't include the prioritization fee, so we continue
-                                if !pubkeys_filter
-                                    .iter()
-                                    .any(|pk| account_keys.iter().any(|a| a == pk))
-                                {
-                                    continue;
-                                }
-                            }
-                            // if there's no filter, or if the filter matches an account in this transaction, we include the fee
-                            prioritization_fees.push(RpcPrioritizationFee {
-                                slot,
-                                prioritization_fee: compute_unit_price,
-                            });
-                        }
+                for (index, pubkey) in account_keys.iter().enumerate() {
+                    if !requested_accounts.contains(pubkey) {
+                        continue;
                     }
+
+                    let is_writable = if index < static_count {
+                        tx.message.is_maybe_writable_with_reserved_addresses(
+                            index,
+                            None::<&HashSet<Pubkey>>,
+                        )
+                    } else {
+                        index < static_count + loaded_writable_count
+                    };
+
+                    if !is_writable {
+                        continue;
+                    }
+
+                    account_minimums
+                        .entry(*pubkey)
+                        .and_modify(|fee| *fee = (*fee).min(compute_unit_price))
+                        .or_insert(compute_unit_price);
                 }
             }
-            Ok(prioritization_fees)
+
+            Ok(prioritization_fees
+                .into_iter()
+                .map(|(slot, (slot_minimum, account_minimums))| {
+                    let mut fee = slot_minimum;
+
+                    if let Some(requested_accounts) = pubkeys_filter.as_ref() {
+                        for pubkey in requested_accounts {
+                            if let Some(account_fee) = account_minimums.get(pubkey) {
+                                fee = fee.max(*account_fee);
+                            }
+                        }
+                    }
+
+                    RpcPrioritizationFee {
+                        slot,
+                        prioritization_fee: fee,
+                    }
+                })
+                .collect())
         })
     }
+}
+
+#[derive(Clone)]
+struct SimulationAccountSnapshot {
+    lamports: u64,
+    owner: Pubkey,
+    data: Vec<u8>,
+}
+
+impl SimulationAccountSnapshot {
+    fn new(account: &impl ReadableAccount) -> Self {
+        Self {
+            lamports: account.lamports(),
+            owner: *account.owner(),
+            data: if is_token_program(account.owner()) {
+                account.data().to_vec()
+            } else {
+                vec![]
+            },
+        }
+    }
+}
+
+fn is_token_program(key: &Pubkey) -> bool {
+    *key == spl_token_interface::id() || *key == spl_token_2022_interface::id()
+}
+
+struct SimulationBalances {
+    pre: Vec<u64>,
+    post: Vec<u64>,
+    pre_tokens: Vec<UiTransactionTokenBalance>,
+    post_tokens: Vec<UiTransactionTokenBalance>,
+}
+
+fn simulation_balances(
+    svm: &SurfnetSvm,
+    message: &VersionedMessage,
+    pubkeys: &[Pubkey],
+    before: &[Option<SimulationAccountSnapshot>],
+    simulation: &std::result::Result<SimulatedTransactionInfo, FailedTransactionMetadata>,
+) -> SurfpoolResult<Option<SimulationBalances>> {
+    // solana-rpc 4.3.0 verifies signatures before entering bank simulation.
+    if matches!(simulation, Err(info) if info.err == TransactionError::SignatureFailure) {
+        return Ok(None);
+    }
+
+    let lamports = |accounts: &[Option<SimulationAccountSnapshot>]| {
+        accounts
+            .iter()
+            .map(|account| account.as_ref().map_or(0, |account| account.lamports))
+            .collect::<Vec<_>>()
+    };
+    let pre = lamports(before);
+    let pre_tokens = simulation_token_balances(svm, message, pubkeys, before)?;
+    let (post, post_tokens) = match simulation {
+        Ok(info) => {
+            let mut after = before.to_vec();
+            for (pubkey, account) in &info.post_accounts {
+                if let Some(index) = pubkeys.iter().position(|key| key == pubkey) {
+                    after[index] = Some(SimulationAccountSnapshot::new(account));
+                }
+            }
+            (
+                lamports(&after),
+                simulation_token_balances(svm, message, pubkeys, &after)?,
+            )
+        }
+        Err(info) => {
+            // Agave 4.3.2 transaction_processor::load_and_execute_sanitized_transactions
+            // collects failed post-balances from rollback accounts, retaining only the fee debit.
+            let mut post = pre.clone();
+            if let Some(fee) = simulation_fee(&info.meta, Some(&info.err))
+                && let Some(payer) = post.first_mut()
+            {
+                *payer -= fee;
+            }
+            (post, pre_tokens.clone())
+        }
+    };
+    Ok(Some(SimulationBalances {
+        pre,
+        post,
+        pre_tokens,
+        post_tokens,
+    }))
+}
+
+fn simulation_fee(metadata: &TransactionMetadata, error: Option<&TransactionError>) -> Option<u64> {
+    // LiteSVM's check_and_process_transaction sets the signature only after payer validation.
+    // Unsigned simulations can still have a default signature, so retain execution metadata
+    // and loading errors as evidence. The calculated fee alone precedes payer validation.
+    let charged = metadata.signature != Signature::default()
+        || metadata.compute_units_consumed > 0
+        || !metadata.logs.is_empty()
+        || !metadata.inner_instructions.is_empty()
+        || matches!(
+            error,
+            Some(
+                TransactionError::InvalidProgramForExecution
+                    | TransactionError::MaxLoadedAccountsDataSizeExceeded
+            )
+        )
+        || (matches!(error, Some(TransactionError::InstructionError(..))) && metadata.fee > 0);
+    (error.is_none() || charged).then_some(metadata.fee)
+}
+
+fn simulation_token_balances(
+    svm: &SurfnetSvm,
+    message: &VersionedMessage,
+    pubkeys: &[Pubkey],
+    accounts: &[Option<SimulationAccountSnapshot>],
+) -> SurfpoolResult<Vec<UiTransactionTokenBalance>> {
+    // Match Agave's collector, including token program keys resolved through ALTs.
+    if !pubkeys.iter().any(is_token_program) {
+        return Ok(vec![]);
+    }
+    let mut balances = vec![];
+    for (index, account) in accounts.iter().enumerate() {
+        let Some(account) = account else { continue };
+        if account.lamports == 0
+            || message.is_invoked(index)
+            || is_token_program(&pubkeys[index])
+            || !is_token_program(&account.owner)
+        {
+            continue;
+        }
+        let Ok(account_index) = u8::try_from(index) else {
+            continue;
+        };
+        let token_info = if account.owner == spl_token_interface::id() {
+            spl_token_interface::state::Account::unpack(&account.data)
+                .map(|token| (token.mint, token.owner, token.amount))
+        } else {
+            StateWithExtensions::<spl_token_2022_interface::state::Account>::unpack(&account.data)
+                .map(|token| (token.base.mint, token.base.owner, token.base.amount))
+        };
+        let Ok((mint_key, owner, amount)) = token_info else {
+            continue;
+        };
+        // A mint may itself be created by this simulation. Prefer this snapshot
+        // over the live SVM, which deliberately contains none of its effects.
+        let mint = match pubkeys.iter().position(|key| *key == mint_key) {
+            Some(index) => accounts[index].clone(),
+            None => svm
+                .get_account(&mint_key)?
+                .as_ref()
+                .map(SimulationAccountSnapshot::new),
+        };
+        let Some(mint) = mint else { continue };
+        if mint.lamports == 0 || mint.owner != account.owner {
+            continue;
+        }
+        let decimals = if account.owner == spl_token_interface::id() {
+            spl_token_interface::state::Mint::unpack(&mint.data).map(|mint| mint.decimals)
+        } else {
+            StateWithExtensions::<spl_token_2022_interface::state::Mint>::unpack(&mint.data)
+                .map(|mint| mint.base.decimals)
+        };
+        let Ok(decimals) = decimals else {
+            continue;
+        };
+        balances.push(
+            TransactionTokenBalance {
+                account_index,
+                mint: mint_key.to_string(),
+                ui_token_amount: token_amount_to_ui_amount_v3(
+                    amount,
+                    &SplTokenAdditionalDataV2::with_decimals(decimals),
+                ),
+                owner: owner.to_string(),
+                program_id: account.owner.to_string(),
+            }
+            .into(),
+        );
+    }
+    Ok(balances)
 }
 
 fn get_simulate_transaction_result(
@@ -2697,6 +2974,8 @@ fn get_simulate_transaction_result(
 ) -> RpcSimulateTransactionResult {
     RpcSimulateTransactionResult {
         accounts,
+        fee: simulation_fee(&metadata, error.as_ref()),
+        loaded_addresses: loaded_addresses.map(UiLoadedAddresses::from),
         err: error.map(|e| e.into()),
         inner_instructions: if include_inner_instructions {
             let account_keys = AccountKeys::new(message.static_account_keys(), loaded_addresses);
@@ -2717,12 +2996,10 @@ fn get_simulate_transaction_result(
         },
         units_consumed: Some(metadata.compute_units_consumed),
         loaded_accounts_data_size,
-        fee: None,
         pre_balances: None,
         post_balances: None,
         pre_token_balances: None,
         post_token_balances: None,
-        loaded_addresses: None,
     }
 }
 
@@ -2761,6 +3038,7 @@ mod tests {
         v0::Message as V0Message,
         v1::{MAX_TRANSACTION_SIZE, Message as V1Message, TransactionConfig},
     };
+    use solana_program_pack::Pack;
     use solana_pubkey::Pubkey;
     use solana_sdk_ids::bpf_loader_upgradeable;
     use solana_signer::Signer;
@@ -2794,7 +3072,7 @@ mod tests {
             remote::SurfnetRemoteClient, svm::MAX_RECENT_BLOCKHASHES_STANDARD,
         },
         tests::helpers::{TestSetup, UNSANITARY_TRANSACTION_ERROR, unsanitary_transactions},
-        types::{SyntheticBlockhash, TransactionWithStatusMeta},
+        types::{SyntheticBlockhash, TokenAccount, TransactionWithStatusMeta},
     };
 
     fn new_airdrop_runloop(
@@ -2826,7 +3104,6 @@ mod tests {
                         svm_locker,
                         block_production_mode,
                         &None,
-                        None,
                         &simnet_config,
                         None,
                     )
@@ -3850,6 +4127,167 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_simulation_metadata_preflight_does_not_invent_empty_loaded_addresses() {
+        for invalid_signature in [false, true] {
+            let (setup, mempool_rx) =
+                TestSetup::new_with_serial_vm_executor_and_mempool(SurfpoolFullRpc);
+            let payer = Keypair::new();
+            let recipient = Pubkey::new_unique();
+            let table = Pubkey::new_unique();
+            let locker = setup.context.svm_locker.clone();
+            locker.with_svm_writer(|svm| {
+                for key in [payer.pubkey(), recipient] {
+                    svm.set_account(
+                        &key,
+                        Account {
+                            lamports: LAMPORTS_PER_SOL,
+                            owner: system_program::id(),
+                            ..Account::default()
+                        },
+                    )
+                    .unwrap();
+                }
+                svm.set_account(
+                    &table,
+                    Account {
+                        lamports: LAMPORTS_PER_SOL,
+                        owner: solana_address_lookup_table_interface::program::id(),
+                        data: AddressLookupTable {
+                            meta: LookupTableMeta::default(),
+                            addresses: vec![recipient].into(),
+                        }
+                        .serialize_for_tests()
+                        .unwrap(),
+                        ..Account::default()
+                    },
+                )
+                .unwrap();
+            });
+            let blockhash = locker.with_svm_reader(|svm| svm.latest_blockhash());
+            let message = V0Message::try_compile(
+                &payer.pubkey(),
+                &[system_instruction::transfer(
+                    &payer.pubkey(),
+                    &recipient,
+                    2 * LAMPORTS_PER_SOL,
+                )],
+                &[AddressLookupTableAccount {
+                    key: table,
+                    addresses: vec![recipient],
+                }],
+                blockhash,
+            )
+            .unwrap();
+            assert_eq!(message.address_table_lookups.len(), 1);
+            let mut tx =
+                VersionedTransaction::try_new(VersionedMessage::V0(message), &[&payer]).unwrap();
+            if invalid_signature {
+                tx.signatures[0] = Signature::default();
+            }
+            let processor = (!invalid_signature).then(|| {
+                std::thread::spawn(move || {
+                    let SimnetCommand::ProcessTransaction(_, tx, status_tx, skip_preflight, _) =
+                        mempool_rx
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .unwrap()
+                    else {
+                        panic!("expected a transaction");
+                    };
+                    hiro_system_kit::nestable_block_on(locker.process_transaction(
+                        &None,
+                        into_versioned_transaction(tx),
+                        status_tx,
+                        skip_preflight,
+                        true,
+                    ))
+                    .unwrap();
+                })
+            });
+            let error = setup
+                .rpc
+                .send_transaction(
+                    Some(setup.context),
+                    bs58::encode(wincode::serialize(&tx).unwrap()).into_string(),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            if let Some(processor) = processor {
+                processor.join().unwrap();
+            }
+            assert_eq!(error.code, jsonrpc_core::ErrorCode::ServerError(-32002));
+            let data = error
+                .data
+                .as_ref()
+                .unwrap_or_else(|| panic!("missing preflight data: {error:?}"));
+            assert_eq!(data.get("loadedAddresses"), Some(&serde_json::Value::Null));
+            for field in [
+                "preBalances",
+                "postBalances",
+                "preTokenBalances",
+                "postTokenBalances",
+            ] {
+                assert_eq!(data[field], serde_json::Value::Null, "{field}");
+            }
+            if invalid_signature {
+                assert_eq!(data["err"], "SignatureFailure");
+                assert_eq!(data["fee"], serde_json::Value::Null);
+            } else {
+                assert!(data["err"]["InstructionError"].is_array());
+                assert_eq!(data["fee"], 5_000);
+            }
+        }
+    }
+
+    #[test]
+    fn test_simulation_metadata_rejects_token_2022_layout_owned_by_legacy_token() {
+        use spl_token_2022_interface::extension::AccountType;
+
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        let mint = Pubkey::new_unique();
+        let owner = Pubkey::new_unique();
+        let token_program = spl_token_interface::id();
+        let pubkeys = [Pubkey::new_unique(), mint, token_program];
+        let message = VersionedMessage::Legacy(LegacyMessage::new(&[], None));
+        let mut mint_data = vec![0; spl_token_interface::state::Mint::LEN];
+        spl_token_interface::state::Mint {
+            decimals: 6,
+            is_initialized: true,
+            ..Default::default()
+        }
+        .pack_into_slice(&mut mint_data);
+        let token = TokenAccount::new(&token_program, owner, mint, None);
+        let account = |data| {
+            Some(SimulationAccountSnapshot::new(&Account {
+                lamports: LAMPORTS_PER_SOL,
+                owner: token_program,
+                data,
+                ..Account::default()
+            }))
+        };
+        let accounts = [account(token.pack_into_vec()), account(mint_data), None];
+        setup.context.svm_locker.with_svm_reader(|svm| {
+            assert_eq!(
+                simulation_token_balances(svm, &message, &pubkeys, &accounts)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            for (index, account_type) in [(0, AccountType::Account), (1, AccountType::Mint)] {
+                let mut malformed = accounts.clone();
+                let data = &mut malformed[index].as_mut().unwrap().data;
+                data.resize(spl_token_interface::state::Account::LEN, 0);
+                data.push(account_type as u8);
+                assert!(
+                    simulation_token_balances(svm, &message, &pubkeys, &malformed)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        });
+    }
+
     #[test_case(TransactionVersion::Legacy(Legacy::Legacy) ; "Legacy transactions")]
     #[test_case(TransactionVersion::Number(0) ; "V0 transactions")]
     #[test_case(TransactionVersion::Number(1) ; "V1 transactions")]
@@ -3896,6 +4334,17 @@ mod tests {
             _ => unimplemented!(),
         };
 
+        let locker = setup.context.svm_locker.clone();
+        let keys = tx.message.static_account_keys().to_vec();
+        let before = locker.with_svm_reader(|svm| {
+            keys.iter()
+                .map(|key| {
+                    svm.get_account(key)
+                        .unwrap()
+                        .map_or(0, |account| account.lamports)
+                })
+                .collect::<Vec<_>>()
+        });
         let simulation_res = setup
             .rpc
             .simulate_transaction(
@@ -3933,6 +4382,43 @@ mod tests {
             })]),
             "Wrong account content"
         );
+        let result = &simulation_res.value;
+        assert_eq!(result.fee, Some(5_000));
+        assert_eq!(result.pre_balances.as_ref(), Some(&before));
+        assert_eq!(result.pre_token_balances, Some(vec![]));
+        assert_eq!(result.post_token_balances, Some(vec![]));
+        assert_eq!(result.loaded_addresses, Some(UiLoadedAddresses::default()));
+        let live_after_simulation = locker.with_svm_reader(|svm| {
+            keys.iter()
+                .map(|key| {
+                    svm.get_account(key)
+                        .unwrap()
+                        .map_or(0, |account| account.lamports)
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            live_after_simulation, before,
+            "simulation must not commit balances"
+        );
+        let execution = locker
+            .with_svm_writer(|svm| svm.send_transaction(tx, false, false))
+            .unwrap();
+        let live_after_execution = locker.with_svm_reader(|svm| {
+            keys.iter()
+                .map(|key| {
+                    svm.get_account(key)
+                        .unwrap()
+                        .map_or(0, |account| account.lamports)
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(result.fee, Some(execution.fee));
+        assert_eq!(
+            result.loaded_accounts_data_size,
+            Some(execution.loaded_accounts_data_size)
+        );
+        assert_eq!(result.post_balances.as_ref(), Some(&live_after_execution));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4089,6 +4575,692 @@ mod tests {
             simulation_res.value.err,
             Some(TransactionError::SignatureFailure.into())
         );
+    }
+
+    #[test_case(spl_token_interface::id(); "legacy token")]
+    #[test_case(spl_token_2022_interface::id(); "Token-2022")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_simulation_metadata_alt_token_balances(token_program: Pubkey) {
+        use solana_program_pack::Pack;
+
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        let payer = Keypair::new();
+        let mint = Pubkey::new_unique();
+        let source = Pubkey::new_unique();
+        let destination = Pubkey::new_unique();
+        let recipient = Pubkey::new_unique();
+        let table = Pubkey::new_unique();
+        let clock = solana_sdk_ids::sysvar::clock::id();
+        let addresses = vec![source, destination, mint, clock];
+        let mut mint_data = vec![0; spl_token_interface::state::Mint::LEN];
+        spl_token_interface::state::Mint {
+            supply: 3_000_000,
+            decimals: 6,
+            is_initialized: true,
+            ..Default::default()
+        }
+        .pack_into_slice(&mut mint_data);
+        let locker = setup.context.svm_locker.clone();
+        locker.with_svm_writer(|svm| {
+            let account = |owner, data| Account {
+                lamports: LAMPORTS_PER_SOL,
+                data,
+                owner,
+                executable: false,
+                rent_epoch: 0,
+            };
+            svm.set_account(&payer.pubkey(), account(system_program::id(), vec![]))
+                .unwrap();
+            svm.set_account(&mint, account(token_program, mint_data))
+                .unwrap();
+            for (key, owner, amount) in [
+                (source, payer.pubkey(), 2_000_000),
+                (destination, recipient, 1_000_000),
+            ] {
+                let mut token = TokenAccount::new(&token_program, owner, mint, None);
+                token.set_amount(amount);
+                svm.set_account(&key, account(token_program, token.pack_into_vec()))
+                    .unwrap();
+            }
+            let lookup = AddressLookupTable {
+                meta: LookupTableMeta::default(),
+                addresses: addresses.clone().into(),
+            };
+            svm.set_account(
+                &table,
+                account(
+                    solana_address_lookup_table_interface::program::id(),
+                    lookup.serialize_for_tests().unwrap(),
+                ),
+            )
+            .unwrap();
+        });
+        let mut transfer = spl_token_2022_interface::instruction::transfer_checked(
+            &token_program,
+            &source,
+            &mint,
+            &destination,
+            &payer.pubkey(),
+            &[],
+            100_000,
+            6,
+        )
+        .unwrap();
+        transfer
+            .accounts
+            .push(AccountMeta::new_readonly(clock, false));
+        let blockhash = locker.with_svm_reader(|svm| svm.latest_blockhash());
+        let message = V0Message::try_compile(
+            &payer.pubkey(),
+            &[transfer.clone()],
+            &[AddressLookupTableAccount {
+                key: table,
+                addresses: addresses.clone(),
+            }],
+            blockhash,
+        )
+        .unwrap();
+        let static_len = message.account_keys.len();
+        let tx = VersionedTransaction::try_new(VersionedMessage::V0(message), &[&payer]).unwrap();
+        let simulation = setup
+            .rpc
+            .simulate_transaction(
+                Some(setup.context.clone()),
+                bs58::encode(wincode::serialize(&tx).unwrap()).into_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(simulation.err, None);
+        assert_eq!(simulation.fee, Some(5_000));
+        assert_eq!(
+            simulation.loaded_addresses,
+            Some(UiLoadedAddresses {
+                writable: vec![source.to_string(), destination.to_string()],
+                readonly: vec![mint.to_string(), clock.to_string()],
+            })
+        );
+        let pre = simulation.pre_token_balances.as_ref().unwrap();
+        let post = simulation.post_token_balances.as_ref().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(post.len(), 2);
+        for (balance, index, amount, owner) in [
+            (&pre[0], static_len, "2000000", payer.pubkey()),
+            (&pre[1], static_len + 1, "1000000", recipient),
+            (&post[0], static_len, "1900000", payer.pubkey()),
+            (&post[1], static_len + 1, "1100000", recipient),
+        ] {
+            assert_eq!(balance.account_index, index as u8);
+            assert_eq!(balance.mint, mint.to_string());
+            assert_eq!(balance.ui_token_amount.amount, amount);
+            assert_eq!(balance.ui_token_amount.decimals, 6);
+            assert_eq!(balance.owner, OptionSerializer::Some(owner.to_string()));
+            assert_eq!(
+                balance.program_id,
+                OptionSerializer::Some(token_program.to_string())
+            );
+        }
+        let failed_message = V0Message::try_compile(
+            &payer.pubkey(),
+            &[
+                transfer,
+                system_instruction::transfer(&payer.pubkey(), &recipient, 2 * LAMPORTS_PER_SOL),
+            ],
+            &[AddressLookupTableAccount {
+                key: table,
+                addresses,
+            }],
+            blockhash,
+        )
+        .unwrap();
+        let failed_tx =
+            VersionedTransaction::try_new(VersionedMessage::V0(failed_message), &[&payer]).unwrap();
+        let failed = setup
+            .rpc
+            .simulate_transaction(
+                Some(setup.context.clone()),
+                bs58::encode(wincode::serialize(&failed_tx).unwrap()).into_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .value;
+        assert!(failed.err.is_some());
+        assert_eq!(failed.fee, Some(5_000));
+        let mut rollback = failed.pre_balances.clone().unwrap();
+        rollback[0] -= 5_000;
+        assert_eq!(failed.post_balances, Some(rollback));
+        let tokens = failed.pre_token_balances.as_ref().unwrap();
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[0].ui_token_amount.amount, "2000000");
+        assert_eq!(tokens[1].ui_token_amount.amount, "1000000");
+        assert_eq!(failed.post_token_balances.as_ref(), Some(tokens));
+
+        let read_amount = |key: &Pubkey| {
+            locker.with_svm_reader(|svm| {
+                TokenAccount::unpack(&svm.get_account(key).unwrap().unwrap().data)
+                    .unwrap()
+                    .amount()
+            })
+        };
+        assert_eq!(read_amount(&source), 2_000_000);
+        assert_eq!(read_amount(&destination), 1_000_000);
+        locker
+            .with_svm_writer(|svm| svm.send_transaction(tx, false, false))
+            .unwrap();
+        assert_eq!(read_amount(&source), 1_900_000);
+        assert_eq!(read_amount(&destination), 1_100_000);
+
+        // Closing an account must remove its post-token entry, rather than pairing
+        // the remaining accounts with pre-token mints by vector position.
+        let cleanup = build_legacy_transaction(
+            &payer.pubkey(),
+            &[&payer],
+            &[
+                spl_token_2022_interface::instruction::burn(
+                    &token_program,
+                    &source,
+                    &mint,
+                    &payer.pubkey(),
+                    &[],
+                    1_900_000,
+                )
+                .unwrap(),
+                spl_token_2022_interface::instruction::close_account(
+                    &token_program,
+                    &source,
+                    &payer.pubkey(),
+                    &payer.pubkey(),
+                    &[],
+                )
+                .unwrap(),
+            ],
+            &blockhash,
+        );
+        let cleanup_result = setup
+            .rpc
+            .simulate_transaction(
+                Some(setup.context),
+                bs58::encode(wincode::serialize(&cleanup).unwrap()).into_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(cleanup_result.err, None);
+        assert_eq!(cleanup_result.pre_token_balances.as_ref().unwrap().len(), 1);
+        assert_eq!(cleanup_result.post_token_balances, Some(vec![]));
+        assert_eq!(read_amount(&source), 1_900_000);
+    }
+
+    #[test_case(spl_token_interface::id(); "legacy token")]
+    #[test_case(spl_token_2022_interface::id(); "Token-2022")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_simulation_metadata_new_mint_and_account(token_program: Pubkey) {
+        use solana_program_pack::Pack;
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        let payer = Keypair::new();
+        let mint = Keypair::new();
+        let token = Keypair::new();
+        let locker = setup.context.svm_locker.clone();
+        locker
+            .airdrop(&payer.pubkey(), 10 * LAMPORTS_PER_SOL)
+            .unwrap()
+            .unwrap();
+        let (mint_rent, account_rent, blockhash) = locker.with_svm_reader(|svm| {
+            (
+                svm.inner
+                    .minimum_balance_for_rent_exemption(spl_token_interface::state::Mint::LEN),
+                svm.inner
+                    .minimum_balance_for_rent_exemption(spl_token_interface::state::Account::LEN),
+                svm.latest_blockhash(),
+            )
+        });
+        let tx = build_legacy_transaction(
+            &payer.pubkey(),
+            &[&payer, &mint, &token],
+            &[
+                system_instruction::create_account(
+                    &payer.pubkey(),
+                    &mint.pubkey(),
+                    mint_rent,
+                    spl_token_interface::state::Mint::LEN as u64,
+                    &token_program,
+                ),
+                spl_token_2022_interface::instruction::initialize_mint2(
+                    &token_program,
+                    &mint.pubkey(),
+                    &payer.pubkey(),
+                    None,
+                    6,
+                )
+                .unwrap(),
+                system_instruction::create_account(
+                    &payer.pubkey(),
+                    &token.pubkey(),
+                    account_rent,
+                    spl_token_interface::state::Account::LEN as u64,
+                    &token_program,
+                ),
+                spl_token_2022_interface::instruction::initialize_account3(
+                    &token_program,
+                    &token.pubkey(),
+                    &mint.pubkey(),
+                    &payer.pubkey(),
+                )
+                .unwrap(),
+                spl_token_2022_interface::instruction::mint_to(
+                    &token_program,
+                    &mint.pubkey(),
+                    &token.pubkey(),
+                    &payer.pubkey(),
+                    &[],
+                    123_456,
+                )
+                .unwrap(),
+            ],
+            &blockhash,
+        );
+        let keys = tx.message.static_account_keys();
+        let token_index = keys.iter().position(|key| *key == token.pubkey()).unwrap();
+        let result = setup
+            .rpc
+            .simulate_transaction(
+                Some(setup.context),
+                bs58::encode(wincode::serialize(&tx).unwrap()).into_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(result.err, None);
+        assert_eq!(result.fee, Some(15_000));
+        assert_eq!(result.pre_token_balances, Some(vec![]));
+        let tokens = result.post_token_balances.unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].account_index, token_index as u8);
+        assert_eq!(tokens[0].mint, mint.pubkey().to_string());
+        assert_eq!(tokens[0].ui_token_amount.amount, "123456");
+        assert_eq!(tokens[0].ui_token_amount.decimals, 6);
+        assert_eq!(tokens[0].ui_token_amount.ui_amount_string, "0.123456");
+        locker.with_svm_reader(|svm| {
+            assert!(svm.get_account(&mint.pubkey()).unwrap().is_none());
+            assert!(svm.get_account(&token.pubkey()).unwrap().is_none());
+        });
+    }
+
+    #[test_case(false; "instruction failure")]
+    #[test_case(true; "expired blockhash")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_simulation_metadata_failure_has_no_invented_post_state(expired: bool) {
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        let payer = Keypair::new();
+        let recipient = Pubkey::new_unique();
+        let locker = setup.context.svm_locker.clone();
+        locker
+            .airdrop(&payer.pubkey(), LAMPORTS_PER_SOL)
+            .unwrap()
+            .unwrap();
+        let blockhash = if expired {
+            Hash::new_unique()
+        } else {
+            locker.with_svm_reader(|svm| svm.latest_blockhash())
+        };
+        let tx = build_legacy_transaction(
+            &payer.pubkey(),
+            &[&payer],
+            &[
+                system_instruction::transfer(&payer.pubkey(), &recipient, 1_000_000),
+                system_instruction::transfer(&payer.pubkey(), &recipient, 2 * LAMPORTS_PER_SOL),
+            ],
+            &blockhash,
+        );
+        let before = locker
+            .with_svm_reader(|svm| svm.get_account(&payer.pubkey()).unwrap().unwrap().lamports);
+        let result = setup
+            .rpc
+            .simulate_transaction(
+                Some(setup.context),
+                bs58::encode(wincode::serialize(&tx).unwrap()).into_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .value;
+        if expired {
+            assert_eq!(result.err, Some(TransactionError::BlockhashNotFound.into()));
+        } else {
+            assert!(result.err.is_some());
+        }
+        assert_eq!(result.fee, (!expired).then_some(5_000));
+        let pre = result.pre_balances.unwrap();
+        let mut post = pre.clone();
+        assert_eq!(pre[0], before);
+        post[0] -= if expired { 0 } else { 5_000 };
+        assert_eq!(result.post_balances, Some(post));
+        assert_eq!(result.pre_token_balances, Some(vec![]));
+        assert_eq!(result.post_token_balances, Some(vec![]));
+        assert_eq!(result.loaded_addresses, Some(UiLoadedAddresses::default()));
+        locker.with_svm_reader(|svm| {
+            assert_eq!(
+                svm.get_account(&payer.pubkey()).unwrap().unwrap().lamports,
+                before
+            );
+            assert!(svm.get_account(&recipient).unwrap().is_none());
+        });
+    }
+
+    #[test_case(spl_token_interface::id(), false; "legacy recipient")]
+    #[test_case(spl_token_interface::id(), true; "legacy readonly")]
+    #[test_case(spl_token_2022_interface::id(), false; "token 2022 recipient")]
+    #[test_case(spl_token_2022_interface::id(), true; "token 2022 readonly")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_simulation_metadata_without_token_program(
+        token_program: Pubkey,
+        unrelated: bool,
+    ) {
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        let payer = Keypair::new();
+        let mint = Pubkey::new_unique();
+        let recipient = Pubkey::new_unique();
+        let locker = setup.context.svm_locker.clone();
+        locker.with_svm_writer(|svm| {
+            let account = |lamports, owner, data| Account {
+                lamports,
+                data,
+                owner,
+                executable: false,
+                rent_epoch: 0,
+            };
+            svm.set_account(
+                &payer.pubkey(),
+                account(LAMPORTS_PER_SOL, system_program::id(), vec![]),
+            )
+            .unwrap();
+            let mut mint_data = vec![0; spl_token_interface::state::Mint::LEN];
+            solana_program_pack::Pack::pack_into_slice(
+                &spl_token_interface::state::Mint {
+                    decimals: 6,
+                    is_initialized: true,
+                    ..Default::default()
+                },
+                &mut mint_data,
+            );
+            svm.set_account(&mint, account(LAMPORTS_PER_SOL, token_program, mint_data))
+                .unwrap();
+            let mut token = TokenAccount::new(&token_program, payer.pubkey(), mint, None);
+            token.set_amount(123_456);
+            svm.set_account(
+                &recipient,
+                account(LAMPORTS_PER_SOL, token_program, token.pack_into_vec()),
+            )
+            .unwrap();
+        });
+        let blockhash = locker.with_svm_reader(|svm| svm.latest_blockhash());
+        let mut ix = if unrelated {
+            let mut ix =
+                system_instruction::transfer(&payer.pubkey(), &Pubkey::new_unique(), 1_000_000);
+            ix.accounts
+                .push(AccountMeta::new_readonly(recipient, false));
+            ix
+        } else {
+            system_instruction::transfer(&payer.pubkey(), &recipient, 1)
+        };
+        // Include the mint as well, so absence of a mint cannot explain empty balances.
+        ix.accounts.push(AccountMeta::new_readonly(mint, false));
+        let tx = build_legacy_transaction(&payer.pubkey(), &[&payer], &[ix], &blockhash);
+        assert!(!tx.message.static_account_keys().contains(&token_program));
+        let result = setup
+            .rpc
+            .simulate_transaction(
+                Some(setup.context),
+                bs58::encode(wincode::serialize(&tx).unwrap()).into_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(result.err, None);
+        assert_eq!(result.pre_token_balances, Some(vec![]));
+        assert_eq!(result.post_token_balances, Some(vec![]));
+    }
+
+    #[test_case(spl_token_interface::id(), false; "legacy system mint")]
+    #[test_case(spl_token_interface::id(), true; "legacy other token mint")]
+    #[test_case(spl_token_2022_interface::id(), false; "token 2022 system mint")]
+    #[test_case(spl_token_2022_interface::id(), true; "token 2022 other token mint")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_simulation_metadata_mint_owner_mismatch(
+        token_program: Pubkey,
+        other_token_program: bool,
+    ) {
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        let payer = Keypair::new();
+        let mint = Pubkey::new_unique();
+        let recipient = Pubkey::new_unique();
+        let locker = setup.context.svm_locker.clone();
+        locker.with_svm_writer(|svm| {
+            let account = |owner, data| Account {
+                lamports: LAMPORTS_PER_SOL,
+                data,
+                owner,
+                executable: false,
+                rent_epoch: 0,
+            };
+            svm.set_account(&payer.pubkey(), account(system_program::id(), vec![]))
+                .unwrap();
+            let mut mint_data = vec![0; spl_token_interface::state::Mint::LEN];
+            solana_program_pack::Pack::pack_into_slice(
+                &spl_token_interface::state::Mint {
+                    decimals: 6,
+                    is_initialized: true,
+                    ..Default::default()
+                },
+                &mut mint_data,
+            );
+            let mint_program = if other_token_program {
+                if token_program == spl_token_interface::id() {
+                    spl_token_2022_interface::id()
+                } else {
+                    spl_token_interface::id()
+                }
+            } else {
+                system_program::id()
+            };
+            svm.set_account(&mint, account(mint_program, mint_data))
+                .unwrap();
+            let mut token = TokenAccount::new(&token_program, payer.pubkey(), mint, None);
+            token.set_amount(987_654);
+            svm.set_account(&recipient, account(token_program, token.pack_into_vec()))
+                .unwrap();
+        });
+        let blockhash = locker.with_svm_reader(|svm| svm.latest_blockhash());
+        let mut ix = system_instruction::transfer(&payer.pubkey(), &recipient, 1);
+        ix.accounts
+            .push(AccountMeta::new_readonly(token_program, false));
+        let tx = build_legacy_transaction(&payer.pubkey(), &[&payer], &[ix], &blockhash);
+        assert!(tx.message.static_account_keys().contains(&token_program));
+        let result = setup
+            .rpc
+            .simulate_transaction(
+                Some(setup.context),
+                bs58::encode(wincode::serialize(&tx).unwrap()).into_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(result.err, None);
+        assert_eq!(result.pre_token_balances, Some(vec![]));
+        assert_eq!(result.post_token_balances, Some(vec![]));
+    }
+
+    #[test_case("instruction", Some(5_000); "executed instruction")]
+    #[test_case("priority", Some(20_000); "executed priority fee")]
+    #[test_case("post_rent", Some(5_000); "post execution rent")]
+    #[test_case("program", Some(5_000); "fees only invalid program")]
+    #[test_case("unsigned_program", Some(5_000); "unsigned fees only invalid program")]
+    #[test_case("data_limit", Some(5_000); "fees only loaded data limit")]
+    #[test_case("unsigned_data_limit", Some(5_000); "unsigned fees only loaded data limit")]
+    #[test_case("poor_payer", None; "insufficient fee funds")]
+    #[test_case("payer_rent", None; "pre execution payer rent")]
+    #[test_case("blockhash", None; "expired blockhash")]
+    #[test_case("signature", None; "invalid signature")]
+    #[test_case("budget", None; "invalid compute budget")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_simulation_metadata_failure_fee_stage(case: &str, expected_fee: Option<u64>) {
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        let payer = Keypair::new();
+        let recipient = Pubkey::new_unique();
+        let locker = setup.context.svm_locker.clone();
+        let payer_balance = match case {
+            "poor_payer" => 1,
+            "payer_rent" => {
+                locker.with_svm_reader(|svm| svm.inner.minimum_balance_for_rent_exemption(0))
+            }
+            _ => LAMPORTS_PER_SOL,
+        };
+        locker
+            .with_svm_writer(|svm| {
+                svm.set_account(
+                    &payer.pubkey(),
+                    Account {
+                        lamports: payer_balance,
+                        data: vec![],
+                        owner: system_program::id(),
+                        executable: false,
+                        rent_epoch: 0,
+                    },
+                )
+            })
+            .unwrap();
+        let mut instructions = vec![];
+        if case == "priority" {
+            instructions.extend([
+                ComputeBudgetInstruction::set_compute_unit_limit(300_000),
+                ComputeBudgetInstruction::set_compute_unit_price(50_000),
+            ]);
+        } else if case == "budget" {
+            instructions.push(ComputeBudgetInstruction::request_heap_frame(1_024));
+        } else if case.ends_with("data_limit") {
+            instructions.push(ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(1));
+        }
+        instructions.push(system_instruction::transfer(
+            &payer.pubkey(),
+            &recipient,
+            if case == "post_rent" {
+                1
+            } else {
+                2 * LAMPORTS_PER_SOL
+            },
+        ));
+        if case.ends_with("program") {
+            instructions.push(Instruction::new_with_bytes(
+                Pubkey::new_unique(),
+                &[],
+                vec![],
+            ));
+        }
+        let blockhash = if case == "blockhash" {
+            Hash::new_unique()
+        } else {
+            locker.with_svm_reader(|svm| svm.latest_blockhash())
+        };
+        let mut tx =
+            build_legacy_transaction(&payer.pubkey(), &[&payer], &instructions, &blockhash);
+        let sig_verify = case == "signature";
+        if sig_verify || case.starts_with("unsigned_") {
+            tx.signatures[0] = Default::default();
+        }
+        let direct = locker
+            .with_svm_reader(|svm| svm.simulate_transaction(tx.clone(), sig_verify))
+            .unwrap_err();
+        match case {
+            "poor_payer" => {
+                assert_eq!(direct.err, TransactionError::InsufficientFundsForFee);
+                // A calculated nonzero fee does not prove the payer was accepted.
+                assert_eq!(direct.meta.fee, 5_000);
+            }
+            "payer_rent" | "post_rent" => assert!(matches!(
+                direct.err,
+                TransactionError::InsufficientFundsForRent { .. }
+            )),
+            "program" | "unsigned_program" => {
+                assert_eq!(direct.err, TransactionError::InvalidProgramForExecution);
+                assert!(direct.meta.logs.is_empty());
+                assert_eq!(direct.meta.compute_units_consumed, 0);
+            }
+            "data_limit" | "unsigned_data_limit" => {
+                assert_eq!(
+                    direct.err,
+                    TransactionError::MaxLoadedAccountsDataSizeExceeded
+                );
+                assert!(direct.meta.logs.is_empty());
+                assert_eq!(direct.meta.compute_units_consumed, 0);
+            }
+            "blockhash" => assert_eq!(direct.err, TransactionError::BlockhashNotFound),
+            "signature" => assert_eq!(direct.err, TransactionError::SignatureFailure),
+            "budget" => {
+                assert!(matches!(direct.err, TransactionError::InstructionError(..)));
+                assert_eq!(direct.meta.fee, 0);
+            }
+            _ => assert!(matches!(direct.err, TransactionError::InstructionError(..))),
+        }
+        let result = setup
+            .rpc
+            .simulate_transaction(
+                Some(setup.context),
+                bs58::encode(wincode::serialize(&tx).unwrap()).into_string(),
+                Some(RpcSimulateTransactionConfig {
+                    sig_verify,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(result.err, Some(direct.err.into()));
+        assert_eq!(result.fee, expected_fee);
+        assert_eq!(
+            result.loaded_accounts_data_size,
+            Some(direct.meta.loaded_accounts_data_size)
+        );
+        if case == "signature" {
+            assert_eq!(result.pre_balances, None);
+            assert_eq!(result.post_balances, None);
+            assert_eq!(result.pre_token_balances, None);
+            assert_eq!(result.post_token_balances, None);
+        } else {
+            let pre = result.pre_balances.unwrap();
+            assert_eq!(pre.len(), tx.message.static_account_keys().len());
+            assert_eq!(pre[0], payer_balance);
+            let mut post = pre;
+            post[0] -= expected_fee.unwrap_or(0);
+            assert_eq!(result.post_balances, Some(post));
+            assert_eq!(result.pre_token_balances, Some(vec![]));
+            assert_eq!(result.post_token_balances, Some(vec![]));
+        }
+        locker.with_svm_reader(|svm| {
+            assert_eq!(
+                svm.get_account(&payer.pubkey()).unwrap().unwrap().lamports,
+                payer_balance
+            );
+            assert!(svm.get_account(&recipient).unwrap().is_none());
+        });
+        if let Some(fee) = expected_fee {
+            let sent = locker
+                .with_svm_writer(|svm| svm.send_transaction(tx, false, false))
+                .unwrap_err();
+            assert_eq!(sent.meta.fee, fee);
+            locker.with_svm_reader(|svm| {
+                assert_eq!(
+                    svm.get_account(&payer.pubkey()).unwrap().unwrap().lamports,
+                    payer_balance - fee
+                );
+                assert!(svm.get_account(&recipient).unwrap().is_none());
+            });
+        }
     }
 
     /// SIMD-0186, as Agave's `load_transaction_accounts` counts it: each loaded account costs 64
@@ -4857,6 +6029,7 @@ mod tests {
 
         let payer_1 = Keypair::new();
         let payer_2 = Keypair::new();
+        let payer_3 = Keypair::new();
         let receiver_pubkey = Pubkey::new_unique();
         let random_pubkey = Pubkey::new_unique();
 
@@ -4880,6 +6053,15 @@ mod tests {
                     None,
                 )
                 .unwrap();
+            let _ = setup
+                .rpc
+                .request_airdrop(
+                    Some(setup.context.clone()),
+                    payer_3.pubkey().to_string(),
+                    2 * LAMPORTS_PER_SOL,
+                    None,
+                )
+                .unwrap();
 
             setup
                 .context
@@ -4889,7 +6071,7 @@ mod tests {
                 .unwrap();
         }
 
-        // send two transactions that include a compute budget instruction
+        // Send two priced transactions and one zero-priced transaction
         {
             let tx_1 = build_legacy_transaction(
                 &payer_1.pubkey(),
@@ -4918,14 +6100,32 @@ mod tests {
                 &recent_blockhash,
             );
 
+            let tx_3 = build_legacy_transaction(
+                &payer_3.pubkey(),
+                &[&payer_3.insecure_clone()],
+                &[system_instruction::transfer(
+                    &payer_3.pubkey(),
+                    &receiver_pubkey,
+                    LAMPORTS_PER_SOL,
+                )],
+                &recent_blockhash,
+            );
+
             send_and_await_transaction(tx_1, setup.clone(), mempool_rx.clone())
                 .await
                 .join()
                 .unwrap();
-            send_and_await_transaction(tx_2, setup.clone(), mempool_rx)
+
+            send_and_await_transaction(tx_2, setup.clone(), mempool_rx.clone())
                 .await
                 .join()
                 .unwrap();
+
+            send_and_await_transaction(tx_3, setup.clone(), mempool_rx)
+                .await
+                .join()
+                .unwrap();
+
             setup
                 .context
                 .svm_locker
@@ -4935,7 +6135,7 @@ mod tests {
         }
 
         // sending the get_recent_prioritization_fees request with an account
-        // should filter the results to only include fees for that account
+        // should return the fee required to write-lock that account in each slot
         let res = setup
             .rpc
             .get_recent_prioritization_fees(
@@ -4944,22 +6144,81 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(res.len(), 1);
-        assert_eq!(res[0].prioritization_fee, 1000);
+        assert_eq!(res.len(), 2);
+        assert!(res[0].slot < res[1].slot);
+        assert_eq!(res[0].prioritization_fee, 0);
+        assert_eq!(res[1].prioritization_fee, 1000);
+
+        let res = setup
+            .rpc
+            .get_recent_prioritization_fees(
+                Some(setup.context.clone()),
+                Some(vec![payer_2.pubkey().to_string()]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.len(), 2);
+        assert!(res[0].slot < res[1].slot);
+        assert_eq!(res[0].prioritization_fee, 0);
+        assert_eq!(res[1].prioritization_fee, 1002);
+
+        let res = setup
+            .rpc
+            .get_recent_prioritization_fees(
+                Some(setup.context.clone()),
+                Some(vec![
+                    payer_1.pubkey().to_string(),
+                    payer_2.pubkey().to_string(),
+                ]),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].prioritization_fee, 0);
+        assert_eq!(res[1].prioritization_fee, 1002);
+
+        let res = setup
+            .rpc
+            .get_recent_prioritization_fees(
+                Some(setup.context.clone()),
+                Some(vec![payer_3.pubkey().to_string()]),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].prioritization_fee, 0);
+        assert_eq!(res[1].prioritization_fee, 0);
+
+        let res = setup
+            .rpc
+            .get_recent_prioritization_fees(
+                Some(setup.context.clone()),
+                Some(vec![compute_budget::id().to_string()]),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].prioritization_fee, 0);
+        assert_eq!(res[1].prioritization_fee, 0);
 
         // sending the get_recent_prioritization_fees request without an account
-        // should return all prioritization fees
+        // should return the minimum prioritization fee for each slot
         let res = setup
             .rpc
             .get_recent_prioritization_fees(Some(setup.context.clone()), None)
             .await
             .unwrap();
+
         assert_eq!(res.len(), 2);
-        assert_eq!(res[0].prioritization_fee, 1000);
-        assert_eq!(res[1].prioritization_fee, 1002);
+        assert!(res[0].slot < res[1].slot);
+        assert_eq!(res[0].prioritization_fee, 0);
+        assert_eq!(res[1].prioritization_fee, 0);
 
         // sending the get_recent_prioritization_fees request with some random account
-        // to filter should return no results
+        // should fall back to each slot's minimum fee
         let res = setup
             .rpc
             .get_recent_prioritization_fees(
@@ -4968,10 +6227,183 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(
-            res.is_empty(),
-            "Expected no prioritization fees for random account"
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].prioritization_fee, 0);
+        assert_eq!(res[1].prioritization_fee, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_recent_prioritization_fees_with_address_lookup_table() {
+        use solana_address_lookup_table_interface::state::{AddressLookupTable, LookupTableMeta};
+
+        let (setup, mempool_rx) =
+            TestSetup::new_with_serial_vm_executor_and_mempool(SurfpoolFullRpc);
+
+        let priced_payer = Keypair::new();
+        let zero_payer = Keypair::new();
+
+        let writable_address = Pubkey::new_unique();
+        let readonly_address = Pubkey::new_unique();
+        let zero_receiver = Pubkey::new_unique();
+        let lookup_key = Pubkey::new_unique();
+
+        // Fund both payers before processing the test transactions.
+        for payer in [&priced_payer, &zero_payer] {
+            setup
+                .rpc
+                .request_airdrop(
+                    Some(setup.context.clone()),
+                    payer.pubkey().to_string(),
+                    2 * LAMPORTS_PER_SOL,
+                    None,
+                )
+                .unwrap();
+        }
+
+        setup
+            .context
+            .svm_locker
+            .confirm_current_block(&None)
+            .await
+            .unwrap();
+
+        // Install a genuine serialized ALT account in the local SVM.
+        let lookup_addresses = vec![writable_address, readonly_address];
+
+        let lookup_table_data = AddressLookupTable {
+            meta: LookupTableMeta {
+                authority: Some(priced_payer.pubkey()),
+                ..Default::default()
+            },
+            addresses: lookup_addresses.clone().into(),
+        };
+
+        setup.context.svm_locker.with_svm_writer(|svm| {
+            svm.set_account(
+                &lookup_key,
+                Account {
+                    lamports: LAMPORTS_PER_SOL,
+                    data: lookup_table_data.serialize_for_tests().unwrap(),
+                    owner: solana_address_lookup_table_interface::program::id(),
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        });
+
+        let recent_blockhash = setup
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.latest_blockhash());
+
+        // Transfer destination is writable. The additional account is readonly.
+        let mut transfer_ix = system_instruction::transfer(
+            &priced_payer.pubkey(),
+            &writable_address,
+            LAMPORTS_PER_SOL,
         );
+        transfer_ix
+            .accounts
+            .push(AccountMeta::new_readonly(readonly_address, false));
+
+        let instructions = [
+            ComputeBudgetInstruction::set_compute_unit_price(1_500),
+            transfer_ix,
+        ];
+
+        let lookup_table = AddressLookupTableAccount {
+            key: lookup_key,
+            addresses: lookup_addresses,
+        };
+
+        let message = V0Message::try_compile(
+            &priced_payer.pubkey(),
+            &instructions,
+            &[lookup_table],
+            recent_blockhash,
+        )
+        .unwrap();
+
+        // These assertions ensure the test truly exercises BOTH loaded types.
+        assert_eq!(message.address_table_lookups.len(), 1);
+
+        assert_eq!(message.address_table_lookups[0].writable_indexes, vec![0]);
+        assert_eq!(message.address_table_lookups[0].readonly_indexes, vec![1]);
+
+        let priced_tx =
+            VersionedTransaction::try_new(VersionedMessage::V0(message), &[&priced_payer]).unwrap();
+
+        // A separate zero-priced transaction establishes a global minimum
+        // without writing to the ALT-loaded writable address.
+        let zero_tx = build_legacy_transaction(
+            &zero_payer.pubkey(),
+            &[&zero_payer],
+            &[system_instruction::transfer(
+                &zero_payer.pubkey(),
+                &zero_receiver,
+                1_000_000,
+            )],
+            &recent_blockhash,
+        );
+
+        send_and_await_transaction(priced_tx, setup.clone(), mempool_rx.clone())
+            .await
+            .join()
+            .unwrap();
+
+        send_and_await_transaction(zero_tx, setup.clone(), mempool_rx)
+            .await
+            .join()
+            .unwrap();
+
+        setup
+            .context
+            .svm_locker
+            .confirm_current_block(&None)
+            .await
+            .unwrap();
+
+        // Writable ALT account must retain its own fee minimum.
+        let writable_fees = setup
+            .rpc
+            .get_recent_prioritization_fees(
+                Some(setup.context.clone()),
+                Some(vec![writable_address.to_string()]),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(writable_fees.len(), 2);
+        assert!(writable_fees[0].slot < writable_fees[1].slot);
+        assert_eq!(writable_fees[0].prioritization_fee, 0);
+        assert_eq!(writable_fees[1].prioritization_fee, 1_500);
+
+        // Readonly ALT account must fall back to the slot minimum.
+        let readonly_fees = setup
+            .rpc
+            .get_recent_prioritization_fees(
+                Some(setup.context.clone()),
+                Some(vec![readonly_address.to_string()]),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(readonly_fees.len(), 2);
+        assert_eq!(readonly_fees[0].prioritization_fee, 0);
+        assert_eq!(readonly_fees[1].prioritization_fee, 0);
+
+        // Unfiltered queries must return one entry per slot.
+        let unfiltered_fees = setup
+            .rpc
+            .get_recent_prioritization_fees(Some(setup.context.clone()), None)
+            .await
+            .unwrap();
+
+        assert_eq!(unfiltered_fees.len(), 2);
+        assert!(unfiltered_fees[0].slot < unfiltered_fees[1].slot);
+        assert_eq!(unfiltered_fees[0].prioritization_fee, 0);
+        assert_eq!(unfiltered_fees[1].prioritization_fee, 0);
     }
 
     /// Airdrops to a payer, then lands one successful and one failed transfer in a
@@ -5398,6 +6830,47 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_blocks_clamps_end_slot_before_checking_range() {
+        // Agave clamps the end slot to the latest slot before it checks the range.
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        setup.context.svm_locker.with_svm_writer(|svm_writer| {
+            svm_writer.latest_epoch_info.absolute_slot = 150;
+        });
+
+        let result = setup
+            .rpc
+            .get_blocks(
+                Some(setup.context.clone()),
+                100,
+                Some(RpcBlocksConfigWrapper::EndSlotOnly(Some(1_000_000))),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.last(), Some(&150));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_blocks_no_end_slot_caps_range() {
+        // Without an end slot, Agave returns at most the maximum range.
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        setup.context.svm_locker.with_svm_writer(|svm_writer| {
+            svm_writer.latest_epoch_info.absolute_slot = 600_100;
+        });
+
+        let result = setup
+            .rpc
+            .get_blocks(Some(setup.context.clone()), 100, None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(result.first(), Some(&100));
+        assert_eq!(result.last(), Some(&500_100));
+        assert_eq!(result.len(), 500_001);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_get_blocks_no_end_slot() {
         let setup = TestSetup::new(SurfpoolFullRpc);
 
@@ -5596,9 +7069,16 @@ mod tests {
         assert_eq!(result, expected);
     }
 
+    #[test_case(false; "tower_bft")]
+    #[test_case(true; "alpenglow")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_get_blocks_leaves_out_slots_a_time_travel_skipped() {
-        let setup = TestSetup::new(SurfpoolFullRpc);
+    async fn test_get_blocks_leaves_out_slots_a_time_travel_skipped(alpenglow: bool) {
+        let features = if alpenglow {
+            surfpool_types::SvmFeatureConfig::new().enable(agave_feature_set::alpenglow::id())
+        } else {
+            surfpool_types::SvmFeatureConfig::new().disable(agave_feature_set::alpenglow::id())
+        };
+        let setup = TestSetup::new_with_features(SurfpoolFullRpc, features);
         let last_block = setup.context.svm_locker.with_svm_writer(|svm_writer| {
             svm_writer.confirm_current_block().unwrap();
             let last_block = svm_writer.get_latest_absolute_slot() - 1;
@@ -5621,8 +7101,9 @@ mod tests {
             .get_block_time(Some(setup.context.clone()), skipped)
             .await
             .unwrap_err();
-        // Not rooted yet: Agave's `BlockNotAvailable`.
-        assert_eq!(block_time.code.code(), -32004);
+        // Alpenglow has rooted the gap; TowerBFT still reports BlockNotAvailable.
+        let expected_error = if alpenglow { -32007 } else { -32004 };
+        assert_eq!(block_time.code.code(), expected_error);
         let block = setup
             .rpc
             .get_block(
@@ -5635,7 +7116,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(block.code.code(), -32004);
+        assert_eq!(block.code.code(), expected_error);
     }
 
     // helper to insert blocks into the SVM at specific slots
@@ -6291,6 +7772,67 @@ mod tests {
         )
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_full_rpc_rejects_too_many_inputs() {
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        let invalid = |n| vec!["invalid".to_string(); n];
+        let pubkeys = |n| {
+            (0..n)
+                .map(|_| Pubkey::new_unique().to_string())
+                .collect::<Vec<_>>()
+        };
+        let assert_too_many = |err: Error, max: usize| {
+            assert_eq!(err.code, jsonrpc_core::ErrorCode::InvalidParams);
+            assert_eq!(err.message, format!("Too many inputs provided; max {max}"));
+        };
+
+        let err = setup
+            .rpc
+            .get_signature_statuses(Some(setup.context.clone()), invalid(257), None)
+            .await
+            .unwrap_err();
+        assert_too_many(err, 256);
+        let signatures = (0..256)
+            .map(|_| Signature::new_unique().to_string())
+            .collect();
+        let statuses = setup
+            .rpc
+            .get_signature_statuses(Some(setup.context.clone()), signatures, None)
+            .await
+            .unwrap();
+        assert_eq!(statuses.value.len(), 256);
+
+        let err = setup
+            .rpc
+            .get_inflation_reward(Some(setup.context.clone()), invalid(33), None)
+            .await
+            .unwrap_err();
+        assert_too_many(err, 32);
+        let rewards = setup
+            .rpc
+            .get_inflation_reward(Some(setup.context.clone()), pubkeys(32), None)
+            .await
+            .unwrap();
+        assert_eq!(rewards.len(), 32);
+
+        let err = setup
+            .rpc
+            .get_recent_prioritization_fees(Some(setup.context.clone()), Some(invalid(129)))
+            .await
+            .unwrap_err();
+        assert_too_many(err, 128);
+        setup
+            .rpc
+            .get_recent_prioritization_fees(Some(setup.context.clone()), Some(pubkeys(128)))
+            .await
+            .unwrap();
+        setup
+            .rpc
+            .get_recent_prioritization_fees(Some(setup.context), None)
+            .await
+            .unwrap();
+    }
+
     /// tests for skip_sig_verify feature
     mod test_skip_sig_verify {
         use solana_client::rpc_config::RpcSendTransactionConfig;
@@ -6633,14 +8175,21 @@ mod tests {
 
     /// A validator answers these from the bank its commitment selects (`get_bank_with_config`),
     /// so the value and the context slot are the finalized bank's, not the tip's.
+    #[test_case(false; "tower_bft")]
+    #[test_case(true; "alpenglow")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn reads_answer_from_the_slot_their_commitment_names() {
+    async fn reads_answer_from_the_slot_their_commitment_names(alpenglow: bool) {
         use crate::rpc::{
             bank_data::{BankData, SurfpoolBankDataRpc},
             minimal::{Minimal, SurfpoolMinimalRpc},
         };
 
-        let setup = TestSetup::new(SurfpoolFullRpc);
+        let features = if alpenglow {
+            surfpool_types::SvmFeatureConfig::new().enable(agave_feature_set::alpenglow::id())
+        } else {
+            surfpool_types::SvmFeatureConfig::new().disable(agave_feature_set::alpenglow::id())
+        };
+        let setup = TestSetup::new_with_features(SurfpoolFullRpc, features);
         let locker = &setup.context.svm_locker;
         for _ in 0..40 {
             locker.confirm_current_block(&None).await.unwrap();
@@ -6668,9 +8217,11 @@ mod tests {
             .rpc
             .is_blockhash_valid(ctx(), tip_blockhash.to_string(), finalized)
             .unwrap();
-        assert!(
-            !valid.value,
-            "the tip blockhash is not in the finalized bank"
+        assert_eq!(valid.context.slot, finalized_slot);
+        assert_eq!(valid.value, alpenglow);
+        assert_eq!(
+            locker.get_latest_absolute_slot() - finalized_slot,
+            if alpenglow { 1 } else { 31 }
         );
 
         let payer = Keypair::new();

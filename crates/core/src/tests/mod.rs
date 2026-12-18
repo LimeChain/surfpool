@@ -1,6 +1,8 @@
 #[cfg(feature = "integration-tests")]
 pub mod bisonfi;
 #[cfg(feature = "integration-tests")]
+pub mod chainlink;
+#[cfg(feature = "integration-tests")]
 pub mod goonfi;
 pub mod helpers;
 #[cfg(feature = "integration-tests")]
@@ -9,10 +11,15 @@ pub mod integration;
 #[cfg(feature = "integration-tests")]
 pub mod kamino;
 #[cfg(feature = "integration-tests")]
+pub mod openbook;
+#[cfg(feature = "integration-tests")]
 pub mod phoenix;
 pub mod plugin;
 #[cfg(feature = "integration-tests")]
+pub mod protocols;
+#[cfg(feature = "integration-tests")]
 pub mod pump;
+pub mod scenario_scripts;
 #[cfg(feature = "integration-tests")]
 pub mod scorch;
 pub mod simnet_events;
