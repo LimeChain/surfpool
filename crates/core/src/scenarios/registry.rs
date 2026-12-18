@@ -81,6 +81,10 @@ pub const KAMINO_LIQUIDITY_IDL_CONTENT: &str =
 pub const KAMINO_LIQUIDITY_OVERRIDES_CONTENT: &str =
     include_str!("./protocols/kamino/liquidity/v1/overrides.yaml");
 
+pub const PROJECT0_V1_IDL_CONTENT: &str = include_str!("./protocols/project0/v1/idl.json");
+pub const PROJECT0_V1_OVERRIDES_CONTENT: &str =
+    include_str!("./protocols/project0/v1/overrides.yaml");
+
 pub const GOONFI_ORACLE_OVERRIDES_CONTENT: &str =
     include_str!("./protocols/goonfi/v2/oracle-overrides.yaml");
 pub const GOONFI_MARKET_OVERRIDES_CONTENT: &str =
@@ -180,6 +184,7 @@ impl TemplateRegistry {
         default.load_raydium_overrides();
         default.load_meteora_overrides();
         default.load_kamino_overrides();
+        default.load_project0_overrides();
         default.load_goonfi_overrides();
         default.load_humidifi_overrides();
         default.load_solfi_overrides();
@@ -390,6 +395,14 @@ impl TemplateRegistry {
             KAMINO_LIQUIDITY_IDL_CONTENT,
             KAMINO_LIQUIDITY_OVERRIDES_CONTENT,
             "kamino-liquidity",
+        );
+    }
+
+    pub fn load_project0_overrides(&mut self) {
+        self.load_protocol_overrides(
+            PROJECT0_V1_IDL_CONTENT,
+            PROJECT0_V1_OVERRIDES_CONTENT,
+            "Project 0",
         );
     }
 
@@ -963,11 +976,11 @@ templates:
         // + Kamino (Lend 17, Scope 3, Farms 5, Swap 2, Vault 5, Liquidity 4 = 36)
         // + Whirlpool (2) + SPL Token (2) + Pump (2) + PumpSwap (3) + GoonFi (4) + HumidiFi (3)
         // + SolFi (4) + BisonFi (3) + Phoenix Eternal (22) + OpenBook v2 (2)
-        // + PancakeSwap CLMM (2) = 100
+        // + PancakeSwap CLMM (2) + Project 0 (Bank 6, MarginfiAccount 2 = 8) = 108
         assert_eq!(
             registry.count(),
-            100,
-            "Registry should load 100 templates total"
+            108,
+            "Registry should load 108 templates total"
         );
 
         assert!(registry.contains("pyth-price-feed-v2"));
@@ -1024,6 +1037,15 @@ templates:
         assert!(registry.contains("kamino-liquidity-strategy-balances"));
         assert!(registry.contains("kamino-liquidity-strategy-rewards"));
         assert!(registry.contains("kamino-liquidity-strategy-guards"));
+
+        assert!(registry.contains("project0-bank-risk-weights"));
+        assert!(registry.contains("project0-bank-limits"));
+        assert!(registry.contains("project0-bank-status"));
+        assert!(registry.contains("project0-bank-oracle"));
+        assert!(registry.contains("project0-bank-interest-rate"));
+        assert!(registry.contains("project0-bank-shares"));
+        assert!(registry.contains("project0-account-balance"));
+        assert!(registry.contains("project0-account-authority"));
 
         assert!(registry.contains("whirlpool-pool-state"));
         assert!(registry.contains("whirlpools-config"));
@@ -1676,6 +1698,7 @@ templates: []
             ("kamino-swap", vec!["Order", "GlobalConfig"]),
             ("kamino-vault", vec!["VaultState", "ReserveWhitelistEntry"]),
             ("kamino-liquidity", vec!["WhirlpoolStrategy"]),
+            ("Project 0", vec!["Bank", "MarginfiAccount"]),
         ] {
             let account_types: BTreeSet<&str> = registry
                 .by_protocol(protocol)
@@ -1691,6 +1714,12 @@ templates: []
                 );
             }
         }
+
+        assert_eq!(
+            registry.by_protocol("Project 0").len(),
+            8,
+            "Should have 8 Project 0 templates"
+        );
 
         let whirlpool_templates = registry.by_protocol("Whirlpool");
         assert_eq!(
@@ -2031,6 +2060,26 @@ templates: []
     }
 
     #[test]
+    fn project0_templates_require_caller_selected_accounts() {
+        let registry = TemplateRegistry::new();
+        let templates = registry.by_protocol("Project 0");
+        assert_eq!(templates.len(), 8);
+        for template in templates {
+            assert_eq!(
+                template.address,
+                AccountAddress::Pubkey(String::new()),
+                "{} must require an explicit target account",
+                template.id
+            );
+            assert!(
+                template.constants.is_empty(),
+                "{} must not embed a backend account catalog",
+                template.id
+            );
+        }
+    }
+
+    #[test]
     fn test_chainlink_data_feed_writes_the_round_the_sdk_reads() {
         let registry = TemplateRegistry::new();
         let template = registry.get("chainlink-data-feed").unwrap();
@@ -2121,6 +2170,47 @@ templates: []
             ),
             "the template must say which receiver owns its accounts"
         );
+    }
+
+    /// `WrappedI80F48.value` is the published `[u8; 16]`: an override takes the 16 little-endian
+    /// bytes of value x 2^48 as an array of numbers, and refuses a decimal string.
+    #[test]
+    fn project0_fixed_point_value_takes_its_sixteen_bytes() {
+        let registry = TemplateRegistry::new();
+        let template = registry.get("project0-bank-risk-weights").unwrap();
+        let discriminator = &template
+            .idl()
+            .accounts
+            .iter()
+            .find(|account| account.name == "Bank")
+            .unwrap()
+            .discriminator;
+        let mut bank = vec![0u8; 4096];
+        bank[..8].copy_from_slice(discriminator);
+
+        let (svm, _simnet_events_rx, _geyser_events_rx) =
+            crate::surfnet::svm::SurfnetSvm::default();
+        let forge = |value: serde_json::Value| {
+            svm.get_forged_account_data(
+                &Pubkey::new_unique(),
+                &bank,
+                template.idl(),
+                &HashMap::from([("config.asset_weight_init.value".to_string(), value)]),
+            )
+        };
+
+        let weight = -(85i128 << 48) / 100;
+        let forged = forge(serde_json::json!(weight.to_le_bytes())).expect("a 16-byte array");
+        assert_eq!(forged.len(), bank.len());
+        assert_eq!(forged[296..312], weight.to_le_bytes());
+        assert_eq!(forged[..296], bank[..296]);
+        assert_eq!(forged[312..], bank[312..]);
+
+        let refusal = |value| forge(value).unwrap_err().to_string();
+        let decimal = refusal(serde_json::json!(weight.to_string()));
+        assert!(decimal.contains("expected vec, found string"), "{decimal}");
+        let short = refusal(serde_json::json!([1, 2, 3]));
+        assert!(short.contains("expected array length of 16"), "{short}");
     }
 
     #[test]
@@ -2621,7 +2711,7 @@ templates: []
     /// Descriptions come from the IDL's own `docs`, or from an explicit `description` in the
     /// YAML. Studio and any LLM reading a template rely on them.
     #[test]
-    fn test_every_kamino_property_has_a_description() {
+    fn test_every_kamino_and_project0_property_has_a_description() {
         let registry = TemplateRegistry::new();
         let mut missing = Vec::new();
         let mut described = 0;
@@ -2633,6 +2723,7 @@ templates: []
             "kamino-swap",
             "kamino-vault",
             "kamino-liquidity",
+            "Project 0",
         ] {
             for template in registry.by_protocol(protocol) {
                 for property in &template.properties {
@@ -2646,7 +2737,7 @@ templates: []
 
         assert!(
             missing.is_empty(),
-            "{} Kamino propert(ies) have no description ({} do):\n  {}",
+            "{} Kamino or Project 0 propert(ies) have no description ({} do):\n  {}",
             missing.len(),
             described,
             missing.join("\n  ")
