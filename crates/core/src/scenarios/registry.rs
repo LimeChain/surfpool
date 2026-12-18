@@ -114,6 +114,10 @@ pub const PHOENIX_ETERNAL_IDL_CONTENT: &str =
 pub const PHOENIX_ETERNAL_OVERRIDES_CONTENT: &str =
     include_str!("./protocols/phoenix-eternal/v1/overrides.yaml");
 
+pub const MANIFEST_V1_IDL_CONTENT: &str = include_str!("./protocols/manifest/v1/idl.json");
+pub const MANIFEST_V1_OVERRIDES_CONTENT: &str =
+    include_str!("./protocols/manifest/v1/overrides.yaml");
+
 pub const OPENBOOK_V2_IDL_CONTENT: &str = include_str!("./protocols/openbook/v2/idl.json");
 pub const OPENBOOK_V2_OVERRIDES_CONTENT: &str =
     include_str!("./protocols/openbook/v2/overrides.yaml");
@@ -188,6 +192,7 @@ impl TemplateRegistry {
         default.load_spl_token_overrides();
         default.load_pump_overrides();
         default.load_phoenix_overrides();
+        default.load_manifest_overrides();
         default.load_openbook_overrides();
         default.load_pancakeswap_overrides();
         if let Err(e) = default.check_keep_alive_imports() {
@@ -432,6 +437,14 @@ impl TemplateRegistry {
             PHOENIX_ETERNAL_IDL_CONTENT,
             PHOENIX_ETERNAL_OVERRIDES_CONTENT,
             "phoenix-eternal",
+        );
+    }
+
+    pub fn load_manifest_overrides(&mut self) {
+        self.load_protocol_overrides(
+            MANIFEST_V1_IDL_CONTENT,
+            MANIFEST_V1_OVERRIDES_CONTENT,
+            "manifest",
         );
     }
 
@@ -963,11 +976,11 @@ templates:
         // + Kamino (Lend 17, Scope 3, Farms 5, Swap 2, Vault 5, Liquidity 4 = 36)
         // + Whirlpool (2) + SPL Token (2) + Pump (2) + PumpSwap (3) + GoonFi (4) + HumidiFi (3)
         // + SolFi (4) + BisonFi (3) + Phoenix Eternal (22) + OpenBook v2 (2)
-        // + PancakeSwap CLMM (2) = 100
+        // + PancakeSwap CLMM (2) + Manifest (3) = 103
         assert_eq!(
             registry.count(),
-            100,
-            "Registry should load 100 templates total"
+            103,
+            "Registry should load 103 templates total"
         );
 
         assert!(registry.contains("pyth-price-feed-v2"));
@@ -1097,6 +1110,10 @@ templates:
         assert!(registry.contains("openbook-v2-open-orders"));
         assert!(registry.contains("pancakeswap-clmm-pool-state"));
         assert!(registry.contains("pancakeswap-clmm-amm-config"));
+
+        assert!(registry.contains("manifest-book-shift"));
+        assert!(registry.contains("manifest-orders-expire"));
+        assert!(registry.contains("manifest-depth-cut"));
     }
 
     #[test]
@@ -1742,6 +1759,13 @@ templates: []
             pancakeswap_templates.len(),
             2,
             "Should have 2 PancakeSwap templates"
+        );
+
+        let manifest_templates = registry.by_protocol("Manifest");
+        assert_eq!(
+            manifest_templates.len(),
+            3,
+            "Should have 3 Manifest templates"
         );
     }
 
