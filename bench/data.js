@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797520939587,
+  "lastUpdate": 1797844841186,
   "repoUrl": "https://github.com/LimeChain/surfpool",
   "entries": {
     "surfpool throughput": [
@@ -1079,6 +1079,66 @@ window.BENCHMARK_DATA = {
             "name": "send_tx_no_profiling/tps_confirmed",
             "value": 2011.187935145921,
             "range": "2000.9..2017.1",
+            "unit": "tx/s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "160472666+NikkiAung@users.noreply.github.com",
+            "name": "Aung Nanda Oo",
+            "username": "NikkiAung"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5064a403991ae1b4ab70ba9755c711c60e15262d",
+          "message": "feat(core): name the program error when a transaction fails (#950)\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-18T14:29:04-05:00",
+          "tree_id": "6b1c0edbede9399193e69bf6baecfd060edbc910",
+          "url": "https://github.com/LimeChain/surfpool/commit/5064a403991ae1b4ab70ba9755c711c60e15262d"
+        },
+        "date": 1797844840774,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "gpa/rps",
+            "value": 119.9,
+            "range": "113.6..125.2",
+            "unit": "req/s"
+          },
+          {
+            "name": "reads/rps",
+            "value": 10021.4,
+            "range": "9898.8..10566.3",
+            "unit": "req/s"
+          },
+          {
+            "name": "send_tx_default/send_rate",
+            "value": 1834.8,
+            "range": "1800.4..1871.0",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_default/tps_confirmed",
+            "value": 1789.327988025633,
+            "range": "1755.7..1822.7",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_no_profiling/send_rate",
+            "value": 1875,
+            "range": "1837.0..1921.9",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_no_profiling/tps_confirmed",
+            "value": 1826.698746485621,
+            "range": "1790.2..1875.2",
             "unit": "tx/s"
           }
         ]
