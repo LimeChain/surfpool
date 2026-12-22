@@ -737,32 +737,59 @@ async fn bisonfi_scenario_set_mid_price() {
 }
 
 /// SCENARIO: thin out a given market so a large trade slips measurably.
+///
+/// Slippage depends on the ratio of the payout reserve to the amount the trade pays out, not on the
+/// size of the reserve. Each reserve below is therefore a multiple of the control payout. The fill
+/// must not improve as the multiple falls from twenty to five to two, a reserve of twice the payout
+/// must cost at least 20 bps, and a reserve of half the payout must not fill the trade.
 #[tokio::test]
 async fn bisonfi_scenario_thin_depth_makes_a_trade_slip() {
     let rig = bisonfi_rig().await;
     for (pool, data, tp) in &rig.quoting {
         let size = BisonfiRig::sell_size(data);
         let quote_reserve = u64::from_le_bytes(data[56..64].try_into().unwrap());
-        let at = |r: u64| {
-            rig.scenario(
+        let control = bisonfi_replay(&rig.elf, pool, data, *tp, size, 0, |_| {})
+            .unwrap_or_else(|e| panic!("{pool}: control failed: {e}"));
+        // Replays the sell with the reserve set to `tenths / 10` times the control payout. The
+        // reserve is capped at its live value, because a reserve above the vault balance fails at
+        // settlement.
+        let covered = |tenths: u64| {
+            let reserve = (u128::from(control) * u128::from(tenths) / 10) as u64;
+            rig.try_scenario(
                 pool,
                 data,
                 *tp,
                 "bisonfi-depth",
-                &[("quote_reserve", serde_json::json!(r))],
+                &[(
+                    "quote_reserve",
+                    serde_json::json!(reserve.min(quote_reserve)),
+                )],
                 size,
                 0,
             )
         };
-        // Raising a reserve above the vault balance breaks settlement, which the template warns
-        // about, so "deep" is the live value and the comparison runs downward from there.
-        let deep = at(quote_reserve);
-        let thin = at(quote_reserve / 2);
-        let thinner = at(quote_reserve / 4);
+        let fill = |tenths: u64| {
+            covered(tenths).unwrap_or_else(|e| {
+                panic!("{pool}: a reserve of {tenths}/10 times the payout must fill the sell: {e}")
+            })
+        };
+
+        let (ample, tight, thin) = (fill(200), fill(50), fill(20));
         assert!(
-            deep >= thin && thin >= thinner && deep > thinner,
-            "{pool}: reducing the payout reserve must never improve the fill and must make it \
-             strictly worse somewhere in the sweep, got {deep} -> {thin} -> {thinner}"
+            control >= ample && ample >= tight && tight >= thin,
+            "{pool}: reducing the payout reserve must never improve the fill, got {control} -> \
+             {ample} -> {tight} -> {thin}"
+        );
+        assert!(
+            thin as f64 <= control as f64 * (1.0 - 0.0020),
+            "{pool}: a reserve of twice the payout must cost the sell at least 20 bps, got {thin} \
+             against {control}"
+        );
+        let starved = covered(5);
+        assert!(
+            matches!(starved, Err(_) | Ok(0)),
+            "{pool}: a reserve of half the payout must prevent the sell from filling, got \
+             {starved:?}"
         );
     }
 }
@@ -1568,8 +1595,10 @@ async fn bisonfi_scenario_dislocated_price_behind_thin_depth() {
             size,
             0,
         );
-        // Now the same dislocation with the payout side starved. Both templates target the same
-        // account, so the scenario applies them together.
+        // The same dislocation with the payout reserve lowered to twice the amount the trade pays
+        // out, capped at its live value. Both templates target the same account, so the scenario
+        // applies them together.
+        let starved_reserve = price_only.saturating_mul(2).min(quote_reserve);
         let registry = TemplateRegistry::new();
         let template = registry
             .get("bisonfi-fair-value")
@@ -1590,7 +1619,7 @@ async fn bisonfi_scenario_dislocated_price_behind_thin_depth() {
             &priced,
             *tp,
             "bisonfi-depth",
-            &[("quote_reserve", serde_json::json!(quote_reserve / 4))],
+            &[("quote_reserve", serde_json::json!(starved_reserve))],
             size,
             0,
         );
@@ -1600,9 +1629,9 @@ async fn bisonfi_scenario_dislocated_price_behind_thin_depth() {
             "{pool}: a 10% higher mid must pay more, got {price_only} vs {control}"
         );
         assert!(
-            both < price_only,
-            "{pool}: starving the payout side must claw back part of the dislocation; the arb has \
-             to look better on paper ({price_only}) than it fills ({both})"
+            both as f64 <= price_only as f64 * (1.0 - 0.0020),
+            "{pool}: a payout reserve of twice the payout must reduce the dislocated fill by at \
+             least 20 bps, got {both} against {price_only}"
         );
         assert!(
             both > control,

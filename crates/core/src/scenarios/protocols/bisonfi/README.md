@@ -71,15 +71,19 @@ upstream datasource before it is changed.
 
 ```
 template: bisonfi-depth
-quote_reserve: <current / 10>     # makes SELLING the base asset expensive
-base_reserve:  <current / 10>     # makes BUYING it expensive
+quote_reserve: <2 x the amount the sale pays out>        # makes SELLING the base asset expensive
+base_reserve:  <2 x the amount the purchase pays out>    # makes BUYING it expensive
 ```
 
 The side the pool pays *out* of is the side that constrains the trade. Set both if the scenario does
 not fix a direction.
 
-**Reach for an order of magnitude.** The response is not linear - a trade worth a couple of percent of
-a reserve barely notices that reserve being quartered.
+**Set the reserve relative to the trade.** Slippage depends on the ratio of the reserve to the amount
+the trade pays out, not on the size of the reserve. A reserve of twenty times the payout or more
+changes the fill by a few basis points on most markets. A reserve of twice the payout costs the trade
+at least 20 bps. A reserve smaller than the payout cannot fill the trade; see the next section.
+Dividing the current reserve by a fixed number has little effect until the result is within a few
+multiples of the payout.
 
 **Lower, never raise.** These fields mirror the balances of the vaults, which this template does not
 touch. Lowering is safe. Raising one above the vault's real balance makes the program compute a payout

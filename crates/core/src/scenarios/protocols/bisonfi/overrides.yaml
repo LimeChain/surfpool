@@ -136,10 +136,13 @@ templates:
       To make SELLING the base token expensive, lower quote_reserve. To make BUYING it expensive,
       lower base_reserve. Set both if the scenario does not fix a direction.
 
-      REACH FOR AN ORDER OF MAGNITUDE. The response is not linear: a trade worth a couple of percent
-      of a reserve barely notices that reserve being quartered. A large reduction produces slippage; a
-      very large one produces an outright "insufficient liquidity" refusal, which is useful in itself
-      for testing how a router handles a venue that cannot fill.
+      SET THE RESERVE RELATIVE TO THE TRADE. Slippage depends on the ratio of the reserve to the
+      amount the trade pays out, not on the size of the reserve. A reserve of twenty times the payout
+      or more changes the fill by a few basis points on most markets. A reserve of twice the payout
+      costs the trade at least 20 bps. A reserve smaller than the payout produces an "insufficient
+      liquidity" refusal, which is useful for testing how a router handles a venue that cannot fill.
+      Dividing the current reserve by a fixed number has little effect until the result is within a
+      few multiples of the payout.
 
       LOWER, DO NOT RAISE. These fields mirror the balances of the token accounts named by base_vault
       and quote_vault, which this template does not touch. Lowering is safe: the pool quotes and pays
