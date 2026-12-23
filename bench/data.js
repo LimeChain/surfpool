@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798038308887,
+  "lastUpdate": 1798039559550,
   "repoUrl": "https://github.com/LimeChain/surfpool",
   "entries": {
     "surfpool throughput": [
@@ -1259,6 +1259,66 @@ window.BENCHMARK_DATA = {
             "name": "send_tx_no_profiling/tps_confirmed",
             "value": 2348.7592307347627,
             "range": "2245.1..2349.5",
+            "unit": "tx/s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "113476981+aek676@users.noreply.github.com",
+            "name": "Anass El Jabiry Kaddir",
+            "username": "aek676"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f7e15372746640541dae078feb9ebfd1a7fabec3",
+          "message": "fix(core): return processed statuses from getSignatureStatuses (#961)",
+          "timestamp": "2026-12-23T09:54:15-05:00",
+          "tree_id": "4fe6c474a3f90cdb5b256d53ffb8300ef05116db",
+          "url": "https://github.com/LimeChain/surfpool/commit/f7e15372746640541dae078feb9ebfd1a7fabec3"
+        },
+        "date": 1798039558645,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "gpa/rps",
+            "value": 169.2,
+            "range": "167.2..170.0",
+            "unit": "req/s"
+          },
+          {
+            "name": "reads/rps",
+            "value": 17494,
+            "range": "17452.0..17732.6",
+            "unit": "req/s"
+          },
+          {
+            "name": "send_tx_default/send_rate",
+            "value": 2400.5,
+            "range": "2325.5..2467.1",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_default/tps_confirmed",
+            "value": 2332.2283785178543,
+            "range": "2270.6..2402.6",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_no_profiling/send_rate",
+            "value": 2390.6,
+            "range": "2325.9..2486.0",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_no_profiling/tps_confirmed",
+            "value": 2328.641005564049,
+            "range": "2268.6..2422.0",
             "unit": "tx/s"
           }
         ]
