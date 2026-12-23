@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797844841186,
+  "lastUpdate": 1798014925903,
   "repoUrl": "https://github.com/LimeChain/surfpool",
   "entries": {
     "surfpool throughput": [
@@ -1139,6 +1139,66 @@ window.BENCHMARK_DATA = {
             "name": "send_tx_no_profiling/tps_confirmed",
             "value": 1826.698746485621,
             "range": "1790.2..1875.2",
+            "unit": "tx/s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "155962781+Fahad-Dezloper@users.noreply.github.com",
+            "name": "Fahad",
+            "username": "Fahad-Dezloper"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2a98876a0af342cdca353909c5e348938f946714",
+          "message": "fix(rpc): report the stake minimum delegation as Agave does (#993)",
+          "timestamp": "2026-12-22T22:03:45-05:00",
+          "tree_id": "63f704474954ce6448fc282d0cb8ceb5106c9e50",
+          "url": "https://github.com/LimeChain/surfpool/commit/2a98876a0af342cdca353909c5e348938f946714"
+        },
+        "date": 1798014925004,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "gpa/rps",
+            "value": 100,
+            "range": "98.0..102.1",
+            "unit": "req/s"
+          },
+          {
+            "name": "reads/rps",
+            "value": 8274.4,
+            "range": "8155.9..8307.5",
+            "unit": "req/s"
+          },
+          {
+            "name": "send_tx_default/send_rate",
+            "value": 1642.8,
+            "range": "1567.1..1646.8",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_default/tps_confirmed",
+            "value": 1604.3217319598346,
+            "range": "1526.9..1607.8",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_no_profiling/send_rate",
+            "value": 1667.1,
+            "range": "1660.6..1681.1",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_no_profiling/tps_confirmed",
+            "value": 1623.3029062748517,
+            "range": "1616.1..1644.9",
             "unit": "tx/s"
           }
         ]
