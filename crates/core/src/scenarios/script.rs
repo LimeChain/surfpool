@@ -35,7 +35,7 @@
 //! | `ctx.phoenix.markets()` | Phoenix Eternal markets: `symbol`, `mark_ticks`, `tick_size`, `base_lot_decimals` |
 //! | `ctx.phoenix.bbo(symbol)` | `{ bid_ticks, ask_ticks, mark_ticks, index_ticks }` |
 //! | `ctx.phoenix.position(trader, symbol)` | The trader's signed base lots in the market |
-//! | `ctx.phoenix.quote(symbol, "buy" or "sell", lots, trader)` | What a market order of `lots` would fill for now, nothing traded: `{ filled, filled_lots, quote_lots, avg_ticks }`. `trader` is any trader account |
+//! | `ctx.phoenix.quote(symbol, "buy" or "sell", lots, trader)` | What a market order of `lots` would fill for now, nothing traded: `{ filled, filled_lots, quote_lots, avg_ticks }`. `trader` is any trader account. The order stops after 64 matches |
 //!
 //! A script is active over an optional interval, in slots counted from its scenario's base slot
 //! as the overrides' are: from `active_from` (default 1) up to but not

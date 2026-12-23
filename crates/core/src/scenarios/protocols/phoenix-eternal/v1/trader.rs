@@ -254,6 +254,10 @@ const ORDER_QUOTE_VIEW_MAGIC: u64 = 0x1529cf1c5cb66f88;
 /// matches against.
 const ORDER_QUOTE_SCRATCH_BYTES: u64 = 4 * 1024 * 1024;
 
+/// The most matches a quote makes. Each resting order it crosses costs Hawkeye about 12,300 CU, so
+/// a quote that sweeps a deep side whole would exceed a transaction's 1.4M CU.
+const ORDER_QUOTE_MATCH_LIMIT: u64 = 64;
+
 /// What Hawkeye's `view_order_quote` returns: what an order would fill for, matched against a
 /// copy of the book, the makers' splines and resting orders included.
 #[repr(C)]
@@ -294,7 +298,7 @@ impl OrderQuoteView {
 /// else a sell. Hawkeye matches it against a copy of the book, so nothing trades. `trader` is any
 /// trader account: the quote reads its positions and checks neither its margin nor its rights.
 /// The order takes immediately or not at all, at any price, and passes over the trader's own
-/// resting orders.
+/// resting orders. It stops after [`ORDER_QUOTE_MATCH_LIMIT`] matches.
 pub fn order_quote(
     sandbox: &mut Sandbox,
     exchange: &Exchange,
@@ -332,7 +336,8 @@ pub fn order_quote(
     data.extend(0_u64.to_le_bytes()); // no minimum base fill
     data.extend(0_u64.to_le_bytes()); // no minimum quote fill
     data.push(2); // self trade: decrement and take
-    data.push(0); // no match limit
+    data.push(1); // a match limit
+    data.extend(ORDER_QUOTE_MATCH_LIMIT.to_le_bytes());
     data.extend([0_u8; 16]); // client order id
     data.push(0); // no last valid slot
     data.push(0); // no order flags
