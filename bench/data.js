@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798014925903,
+  "lastUpdate": 1798038308887,
   "repoUrl": "https://github.com/LimeChain/surfpool",
   "entries": {
     "surfpool throughput": [
@@ -1199,6 +1199,66 @@ window.BENCHMARK_DATA = {
             "name": "send_tx_no_profiling/tps_confirmed",
             "value": 1623.3029062748517,
             "range": "1616.1..1644.9",
+            "unit": "tx/s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "micaiahreid@gmail.com",
+            "name": "Micaiah Reid",
+            "username": "MicaiahReid"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "066589896b657cd446cbd75f0c68cedbaad35821",
+          "message": "ci: add pull request hygiene checks (#1053)",
+          "timestamp": "2026-12-23T09:50:44-05:00",
+          "tree_id": "a684eeffeb6b557b0b4e638db60b3dc166f8ebdd",
+          "url": "https://github.com/LimeChain/surfpool/commit/066589896b657cd446cbd75f0c68cedbaad35821"
+        },
+        "date": 1798038308161,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "gpa/rps",
+            "value": 161,
+            "range": "160.8..167.1",
+            "unit": "req/s"
+          },
+          {
+            "name": "reads/rps",
+            "value": 16927,
+            "range": "16332.2..17071.1",
+            "unit": "req/s"
+          },
+          {
+            "name": "send_tx_default/send_rate",
+            "value": 2401.8,
+            "range": "2346.3..2435.4",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_default/tps_confirmed",
+            "value": 2332.5234836336044,
+            "range": "2286.0..2378.2",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_no_profiling/send_rate",
+            "value": 2409.9,
+            "range": "2305.2..2411.1",
+            "unit": "tx/s"
+          },
+          {
+            "name": "send_tx_no_profiling/tps_confirmed",
+            "value": 2348.7592307347627,
+            "range": "2245.1..2349.5",
             "unit": "tx/s"
           }
         ]
